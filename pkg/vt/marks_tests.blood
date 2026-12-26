@@ -695,3 +695,60 @@ test "erasing the screen drops its prompts and keeps output marks and scrollback
     }
     assert left == 1u64
 }
+
+test "CSI 0 J and CSI 1 J erase prompts on the cursor row by column and keep ring invariants" {
+    // CSI H CSI J (standard clear at (0, 0)) must erase the prompt on row 0 too.
+    let t = Terminal.new(4u64, 20u64)
+    t.feed_str("\x1b]133;A\x07$ \x1b]133;B\x07ls\x1b]133;C\x07\r\nok\x1b]133;D;0\x07\r\n")
+    t.feed_str("\x1b]133;A\x07$ \x1b]133;B\x07")
+    t.feed_str("\x1b[H\x1b[J")
+    let prompts0: u64 = 0u64
+    let done_outputs0: u64 = 0u64
+    for i in 0u64..t.prompt_marks_len() {
+        let .Some(mark) = t.prompt_mark_at(i) else { assert false; return }
+        match mark.phase {
+            .Prompt | .Input => prompts0 += 1u64,
+            .Output { exit_code: .Some(_) } => done_outputs0 += 1u64,
+            .Output { exit_code: .None } => {},
+        }
+    }
+    assert prompts0 == 0u64
+    assert done_outputs0 == 0u64
+
+    // Partial CSI 0 J keeps a prompt before the cursor on the same row and drops input at/after it.
+    let t2 = Terminal.new(4u64, 20u64)
+    t2.feed_str("\x1b]133;A\x07$ \x1b]133;B\x07echo\r\n\x1b]133;A\x07$ \x1b]133;B\x07")
+    t2.feed_str("\x1b[1;3H\x1b[0J")
+    assert t2.prompt_marks_len() == 1u64
+    assert t2.prompt_mark_at(0u64) is .Some(m0) && m0.abs_row == 0u64 && m0.col == 0u64 && (m0.phase is .Prompt)
+
+    // CSI 1 J erases row 0 and columns 0..=col on the cursor row while keeping marks after col.
+    let t3 = Terminal.new(4u64, 20u64)
+    t3.feed_str("\x1b]133;A\x07$ \x1b]133;B\x07old\r\n\x1b]133;A\x07$ \x1b]133;B\x07keep\r\n\x1b]133;A\x07$ ")
+    // Cursor at row 1 (1-based 2), col 1 (1-based 2): drops prompt at (1, 0), keeps input at (1, 2) and row 2 prompt.
+    t3.feed_str("\x1b[2;2H\x1b[1J")
+    assert t3.prompt_marks_len() == 2u64
+    assert t3.prompt_mark_at(0u64) is .Some(m1) && m1.abs_row == 1u64 && m1.col == 2u64 && (m1.phase is .Input)
+    assert t3.prompt_mark_at(1u64) is .Some(m2) && m2.abs_row == 2u64 && m2.col == 0u64 && (m2.phase is .Prompt)
+    // Surviving last prompt still receives exit code from OSC 133;D (recorded at cursor (1, 1), shifting row 2 prompt to index 2).
+    t3.feed_str("\x1b]133;D;42\x07")
+    assert t3.prompt_marks().exit_code_at(2u64) == .Some(42i32)
+
+    // Direct ring-invariant check: erasing all marks resets head/mono/last_prompt_seq; erasing active prompt clears last_prompt_seq.
+    let m = PromptMarks.new()
+    m.record(mk_mark(1u64, 0u64, 0u64, .Prompt))
+    m.record(mk_mark(2u64, 1u64, 0u64, .Prompt))
+    m.evict_before(1u64)
+    assert m.head == 1u64 && m.count == 1u64 && m.last_prompt_seq == 2u64
+    m.erase_prompts(0u64, 0u64, 1u64, 0u64)
+    assert m.count == 0u64 && m.head == 0u64 && m.mono && m.last_prompt_seq == 0u64 && m.last_prompt_hint == 0u64
+
+    let m2 = PromptMarks.new()
+    m2.record(mk_mark(1u64, 0u64, 0u64, .Prompt))
+    m2.record(mk_mark(2u64, 2u64, 0u64, .Prompt))
+    // Drop the active prompt on row 2 while keeping row 0; subsequent Output exit_code must not touch row 0.
+    m2.erase_prompts(2u64, 0u64, 3u64, 0u64)
+    assert m2.count == 1u64 && m2.last_prompt_seq == 0u64
+    m2.record(mk_mark(3u64, 2u64, 0u64, .Output { exit_code: .Some(9i32) }))
+    assert m2.exit_code_at(0u64) == .None
+}
