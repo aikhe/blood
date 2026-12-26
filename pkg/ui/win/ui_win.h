@@ -1,5 +1,5 @@
-// Internal C interface for Blood's owned Windows D3D12 + DirectWrite renderer (pkg/ui/win/).
-// Shared between d3d12_win.c, text_win.c, smoke_win.c, and the Win32/DComp shell (shell_win.c).
+// Internal C interface for Blood's owned Windows D3D11 + DirectWrite renderer (pkg/ui/win/).
+// Shared between d3d11_win.c, text_win.c, smoke_win.c, and the Win32/DComp shell (shell_win.c).
 #pragma once
 #include "../ui_host_abi.h"
 #include <math.h>
@@ -78,6 +78,21 @@ static inline blood_f16x4 ui_f16x4(float a, float b, float c, float d) {
     return out;
 }
 
+// Reads one binary16 lane without the compiler-rt call that _Float16 conversions need on Windows.
+static inline float ui_f16_lane(const void *vec, uint32_t lane) {
+    uint16_t b;
+    memcpy(&b, (const uint8_t *)vec + lane * 2u, 2u);
+    uint32_t sign = (uint32_t)(b & 0x8000u) << 16u, exp = (b >> 10u) & 31u, mant = b & 0x3FFu;
+    if (exp == 0u) {
+        float f = (float)mant * 5.9604644775390625e-8f;
+        return sign ? -f : f;
+    }
+    uint32_t u = sign | ((exp == 31u ? 255u : exp + 112u) << 23u) | (mant << 13u);
+    float f;
+    memcpy(&f, &u, 4u);
+    return f;
+}
+
 static inline float ui_win_srgb_to_lin(uint8_t c) {
     float s = (float)c / 255.0f;
     return s <= 0.04045f ? s / 12.92f : powf((s + 0.055f) / 1.055f, 2.4f);
@@ -114,10 +129,12 @@ uint32_t       ui_text_shape_band(
 );
 bool           ui_text_take_dirty(UiText *t, uint32_t *y0, uint32_t *y1);
 const uint8_t *ui_text_atlas(const UiText *t);
-// Forces the entire atlas dirty (e.g., after D3D12 device-removed recovery rebuilds the GPU atlas).
+// Rows of the atlas in use. Only these may be read.
+uint32_t       ui_text_atlas_rows(const UiText *t);
+// Changes whenever cached glyphs move or are dropped.
+uint64_t       ui_text_atlas_epoch(const UiText *t);
+// Forces the entire atlas dirty (e.g., after device-removed recovery rebuilds the GPU atlas).
 void           ui_text_mark_all_dirty(UiText *t);
-// Restores a dirty row span [y0, y1) when an atlas upload command list aborts before submission.
-void           ui_text_mark_dirty_range(UiText *t, uint32_t y0, uint32_t y1);
 float          ui_text_measure(
     UiText *t, float scale,
     const uint8_t *text, uint64_t text_len,
@@ -130,7 +147,7 @@ bool           ui_text_font_metrics(UiText *t, float size_pt, uint32_t face, flo
 void           ui_text_shape_stats(const UiText *t, uint64_t *hits, uint64_t *misses);
 
 // -----------------------------------------------------------------------------
-// Owned D3D12 renderer (d3d12_win.c): headless offscreen RT + swapchain hooks
+// Owned D3D11 renderer (d3d11_win.c): headless offscreen RT + swapchain hooks
 // -----------------------------------------------------------------------------
 typedef enum UiWinSurfaceKind {
     UI_WIN_SURFACE_HEADLESS = 0, // Offscreen B8G8R8A8_UNORM_SRGB render target + readback
@@ -195,14 +212,14 @@ bool     ui_gpu_is_warp(const UiGpu *g);
 uint64_t ui_gpu_device_removed_count(const UiGpu *g);
 uint64_t ui_gpu_recover_backoff_us(const UiGpu *g);
 bool     ui_gpu_recover_device_removed(UiGpu *g);
-// Drains ID3D12InfoQueue (when BLOOD_UI_D3D12_DEBUG=1 is active), logs any messages to stderr,
+// Drains ID3D11InfoQueue (when BLOOD_UI_D3D11_DEBUG=1 is active), logs any messages to stderr,
 // and returns the number of Error/Corruption/Warning messages observed.
 uint64_t ui_gpu_debug_error_count(const UiGpu *g);
 
 
 // -----------------------------------------------------------------------------
 // Windows capability mask & internal Win32 shell / UIA / IME / Clipboard hooks
-// (UI_CAP_GLASS stays unset until D3D12 implements per-quad QUAD_FROST blur.)
+// (UI_CAP_GLASS stays unset until D3D11 implements per-quad QUAD_FROST blur.)
 // -----------------------------------------------------------------------------
 #define UI_CAP_WIN_ALL (        \
     UI_CAP_TRIS               | \
@@ -261,7 +278,7 @@ UiWinSpaceAction ui_win_classify_space_key(uint32_t mods, bool altgr, bool kbd_o
 // Win32 UTF-8 <-> UTF-16 clipboard helpers (CF_UNICODETEXT), owned by host's HWND when windowed.
 bool     ui_win_clipboard_set_utf8(uint64_t host, const uint8_t *utf8, uint64_t len);
 uint64_t ui_win_clipboard_get_utf8(uint64_t host, uint8_t *out, uint64_t out_cap);
-// Returns D3D12 debug info-queue error count for a live window host (0 when debug layer inactive).
+// Returns D3D11 debug info-queue error count for a live window host (0 when debug layer inactive).
 uint64_t ui_win_debug_error_count(uint64_t host);
 // Creates an AddRef'd IRawElementProviderSimple* for a live host's UIA root (caller must Release).
 void    *ui_win_a11y_root_for_host(uint64_t host);

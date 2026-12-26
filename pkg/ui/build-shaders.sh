@@ -93,8 +93,8 @@ if ! sh mac/build-metallib.sh --check; then
     fail=1
 fi
 
-# 4c. Verify checked-in Windows DXIL bytecode matches shaders.hlsl and its manifest hash.
-if ! sh win/build-dxil.sh --check; then
+# 4c. Verify checked-in Windows DXBC bytecode matches shaders.hlsl and its manifest hash.
+if ! sh win/build-dxbc.sh --check; then
     fail=1
 fi
 

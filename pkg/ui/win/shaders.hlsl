@@ -1,4 +1,4 @@
-// Owned HLSL shaders for ui on Windows (pkg/ui/win/shaders.hlsl), the D3D12 port of
+// Owned HLSL shaders for ui on Windows (pkg/ui/win/shaders.hlsl), the D3D11 port of
 // pkg/ui/linux/shaders.wgsl.inc and pkg/ui/mac/shaders.metal.inc:
 // - Instanced 80-byte QuadInst: continuous squircle corners, crisp 1px borders,
 //   Wallace analytical Gaussian box shadows (polynomial erf), glass, radial glow,
@@ -13,6 +13,8 @@
 //   over a rect, clipped and tinted.
 // Struct layouts match pkg/ui/mac/ui_types.h byte-for-byte; f16x4 is packed as uint2
 // and f16x2 as uint, unpacked via f16tof32() for 100% Feature Level 11_0+ and WARP support.
+// fxc reports every early return in a function as an uninitialized value.
+#pragma warning(disable : 4000)
 
 struct QuadInst {
     float4 rect;
@@ -530,6 +532,10 @@ GlyphVOut glyph_vs(uint vid : SV_VertexID, uint inst_id : SV_InstanceID) {
     outv.pt = (px0 + outv.cell) / max(scale, 1e-4);
     outv.pos = to_ndc(outv.pt);
     outv.uv = unpack_f16x2(g.uv_pos) + o * uvs + o * grow * (uvs / max(sz, float2(1.0, 1.0)));
+    // Instances address the full 2048-row atlas (UI_ATLAS_DIM). The texture holds the rows in use.
+    uint aw, ah;
+    atlas.GetDimensions(aw, ah);
+    outv.uv.y *= 2048.0 / max((float)ah, 1.0);
     outv.color = unpack_f16x4(g.color);
     outv.clip_ix = g.clip_ix;
     outv.frac_px = frac_px;

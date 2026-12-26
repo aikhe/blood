@@ -957,7 +957,7 @@ cp pkg/ui/mac/ui_types.metal.inc "$d/mac/ui_types.metal.inc"
 cp pkg/ui/win/shaders.hlsl "$d/win/shaders.hlsl"
 : > "$d/ui_clips.h"
 echo 'exit 0' > "$d/mac/build-metallib.sh"
-echo 'exit 0' > "$d/win/build-dxil.sh"
+echo 'exit 0' > "$d/win/build-dxbc.sh"
 exec sh "$d/build-shaders.sh" --check
 "##
         let failed = run_cmd(["sh", "-c", fail_script, "sh", dir])?

@@ -45,11 +45,11 @@ _Static_assert(FACE_ID_CAP >= UI_FACE_SLOTS && FACE_ID_CAP <= 0x3FFFu, "face_cac
 #define SCRIPT_CAP            128u
 #define UI_CLUSTER_SPACE      0x80000000u
 
-// Bounded <= 4 MB shaped-glyph + width cache (~3.59 MB total footprint).
+// Bounded shaped-glyph + width cache, at most 1.4 MB and committed as it fills.
 #define SHAPE_CACHE_BITS      11u
 #define SHAPE_CACHE_SLOTS     (1u << SHAPE_CACHE_BITS)
-#define SHAPE_CACHE_GLYPH_CAP 98304u
-#define SHAPE_CACHE_TEXT_CAP  524288u
+#define SHAPE_CACHE_GLYPH_CAP 32768u
+#define SHAPE_CACHE_TEXT_CAP  262144u
 #define SHAPE_CACHE_PROBES    16u
 
 #define DW_RELEASE(p) do { if (p) { (p)->lpVtbl->Release(p); (p) = NULL; } } while (0)
@@ -62,6 +62,7 @@ typedef struct FaceSlot {
     IDWriteFontFace       *face;       // Resolved primary face
     DWRITE_FONT_METRICS    metrics;
     uint16_t               face_id;
+    bool                   mono;
     bool                   set;
 } FaceSlot;
 
@@ -71,11 +72,11 @@ typedef struct FaceCacheEntry {
     uint16_t            id;
 } FaceCacheEntry;
 
+// A rasterized glyph, ready to copy into a GlyphInst. Free entries have key 0.
 typedef struct GlyphEntry {
-    uint64_t key;
-    uint16_t x, y, w, h;
-    int16_t  bx, by;
-    bool     used;
+    uint64_t    key;
+    blood_f16x2 uv_pos, uv_size, size;
+    int16_t     bx, by;
 } GlyphEntry;
 
 typedef struct ShapedGlyph {
@@ -119,6 +120,7 @@ struct UiText {
     IDWriteFactory3       *factory;
     IDWriteFontCollection *sys_col;
     IDWriteTextAnalyzer   *analyzer;
+    IDWriteTextAnalyzer1  *analyzer1; // NULL before Windows 8.1
     IDWriteFontFallback   *fallback;
     float                  scale;
     FaceSlot               slots[UI_FACE_SLOTS];
@@ -127,10 +129,12 @@ struct UiText {
     uint32_t               face_cache_n;
     uint16_t               next_face_id;
     GlyphEntry             glyphs[GLYPH_CAP];
-    uint8_t               *atlas;
+    uint8_t               *atlas; // Committed down to the last used row
+    size_t                 atlas_bytes;
     uint8_t               *scratch; // GLYPH_MAX_PX * GLYPH_MAX_PX
     uint32_t               shelf_x, shelf_y, shelf_h;
     uint32_t               dirty_y0, dirty_y1;
+    uint64_t               atlas_epoch;
     bool                   atlas_full;
     ShapedGlyph            shaped[SHAPE_CAP];
 
@@ -146,10 +150,12 @@ struct UiText {
     DWRITE_GLYPH_OFFSET             *sh_offs;
     uint32_t                         sh_glyph_cap;
 
-    // Bounded <= 4 MB shaped-glyph + width cache.
+    // Bounded shaped-glyph + width cache.
     ShapeCacheEntry       *sc_entries;
     ShapedGlyph           *sc_glyphs;
     uint8_t               *sc_text;
+    size_t                 sc_glyph_bytes;
+    size_t                 sc_text_bytes;
     uint32_t               sc_glyph_used;
     uint32_t               sc_text_used;
     uint64_t               shape_cache_hits;
@@ -165,6 +171,24 @@ static DWRITE_FONT_WEIGHT map_weight(uint32_t w) {
         case 5u: return DWRITE_FONT_WEIGHT_LIGHT;
         default: return DWRITE_FONT_WEIGHT_BOLD;
     }
+}
+
+// Address space that takes memory only once commit_pages() reaches it.
+static void *reserve_pages(size_t bytes) {
+    return VirtualAlloc(NULL, bytes, MEM_RESERVE, PAGE_READWRITE);
+}
+
+// Makes the first `need` bytes of a reservation usable. New pages are zero.
+static bool commit_pages(void *base, size_t *have, size_t need) {
+    if (need <= *have) return true;
+    need = (need + 0xFFFFu) & ~(size_t)0xFFFFu;
+    if (!VirtualAlloc(base, need, MEM_COMMIT, PAGE_READWRITE)) return false;
+    *have = need;
+    return true;
+}
+
+static void free_pages(void *base) {
+    if (base) (void)VirtualFree(base, 0u, MEM_RELEASE);
 }
 
 static uint64_t hash_utf8_bytes(const uint8_t *s, uint32_t len) {
@@ -373,6 +397,14 @@ static void clear_face_cache(UiText *t) {
     t->next_face_id = 1u;
 }
 
+static bool is_monospaced(IDWriteFontFace *face) {
+    IDWriteFontFace1 *f1 = NULL;
+    if (FAILED(face->lpVtbl->QueryInterface(face, &UI_IID_IDWriteFontFace1, (void **)&f1)) || !f1) return false;
+    bool mono = f1->lpVtbl->IsMonospacedFont(f1) != FALSE;
+    f1->lpVtbl->Release(f1);
+    return mono;
+}
+
 static uint16_t intern_face(UiText *t, IDWriteFontFace *face, DWRITE_FONT_METRICS *out_metrics) {
     if (!face) return 0u;
     for (uint32_t i = 0u; i < t->face_cache_n; i++) {
@@ -397,14 +429,16 @@ static uint16_t intern_face(UiText *t, IDWriteFontFace *face, DWRITE_FONT_METRIC
 }
 
 static void forget_glyphs(UiText *t) {
+    t->atlas_epoch++;
     clear_shape_cache(t);
     memset(t->glyphs, 0, sizeof(t->glyphs));
-    memset(t->atlas, 0, (size_t)UI_ATLAS_DIM * UI_ATLAS_DIM);
+    (void)VirtualFree(t->atlas, 0u, MEM_DECOMMIT);
+    t->atlas_bytes = 0u;
     t->shelf_x = 1u;
     t->shelf_y = 1u;
     t->shelf_h = 0u;
-    t->dirty_y0 = 0u;
-    t->dirty_y1 = UI_ATLAS_DIM;
+    t->dirty_y0 = UI_ATLAS_DIM;
+    t->dirty_y1 = 0u;
     t->atlas_full = false;
     clear_face_cache(t);
     for (uint32_t i = 0u; i < UI_FACE_SLOTS; i++) {
@@ -487,6 +521,7 @@ static bool resolve_family_in_collection(
     out->face = face;
     face->lpVtbl->GetMetrics(face, &out->metrics);
     out->face_id = intern_it ? intern_face(t, face, NULL) : 0u;
+    out->mono = is_monospaced(face);
     out->set = true;
     return true;
 }
@@ -583,6 +618,7 @@ static bool resolve_postscript_in_collection(
     out->face = face;
     face->lpVtbl->GetMetrics(face, &out->metrics);
     out->face_id = intern_face(t, face, NULL);
+    out->mono = is_monospaced(face);
     out->set = true;
     DW_RELEASE(best_font);
     DW_RELEASE(best_ff);
@@ -652,6 +688,7 @@ static bool resolve_font_file(UiText *t, const WCHAR *wpath, DWRITE_FONT_WEIGHT 
     out->face = face;
     face->lpVtbl->GetMetrics(face, &out->metrics);
     out->face_id = intern_face(t, face, NULL);
+    out->mono = is_monospaced(face);
     out->set = true;
     return true;
 }
@@ -665,11 +702,11 @@ static bool init_default_slot(UiText *t, uint32_t slot, const WCHAR *primary, co
 UiText *ui_text_create(float scale) {
     UiText *t = calloc(1, sizeof(UiText));
     if (!t) return NULL;
-    t->atlas = calloc((size_t)UI_ATLAS_DIM * UI_ATLAS_DIM, 1u);
+    t->atlas = reserve_pages((size_t)UI_ATLAS_DIM * UI_ATLAS_DIM);
     t->scratch = calloc((size_t)GLYPH_MAX_PX * GLYPH_MAX_PX, 1u);
     t->sc_entries = calloc(SHAPE_CACHE_SLOTS, sizeof(ShapeCacheEntry));
-    t->sc_glyphs = malloc((size_t)SHAPE_CACHE_GLYPH_CAP * sizeof(ShapedGlyph));
-    t->sc_text = malloc(SHAPE_CACHE_TEXT_CAP);
+    t->sc_glyphs = reserve_pages((size_t)SHAPE_CACHE_GLYPH_CAP * sizeof(ShapedGlyph));
+    t->sc_text = reserve_pages(SHAPE_CACHE_TEXT_CAP);
     if (!t->atlas || !t->scratch || !t->sc_entries || !t->sc_glyphs || !t->sc_text) {
         ui_text_destroy(t);
         return NULL;
@@ -697,6 +734,7 @@ UiText *ui_text_create(float scale) {
         ui_text_destroy(t);
         return NULL;
     }
+    (void)t->analyzer->lpVtbl->QueryInterface(t->analyzer, &UI_IID_IDWriteTextAnalyzer1, (void **)&t->analyzer1);
     hr = t->factory->lpVtbl->GetSystemFontFallback(t->factory, &t->fallback);
     if (FAILED(hr) || !t->fallback) {
         ui_text_destroy(t);
@@ -731,6 +769,7 @@ UiText *ui_text_create(float scale) {
                         t->slots[0].weight = DWRITE_FONT_WEIGHT_REGULAR;
                         face->lpVtbl->GetMetrics(face, &t->slots[0].metrics);
                         t->slots[0].face_id = intern_face(t, face, NULL);
+                        t->slots[0].mono = is_monospaced(face);
                         t->slots[0].set = true;
                     }
                     DW_RELEASE(f);
@@ -755,11 +794,12 @@ void ui_text_destroy(UiText *t) {
     }
     clear_face_cache(t);
     DW_RELEASE(t->fallback);
+    DW_RELEASE(t->analyzer1);
     DW_RELEASE(t->analyzer);
     DW_RELEASE(t->sys_col);
     DW_RELEASE(t->factory);
-    free(t->sc_text);
-    free(t->sc_glyphs);
+    free_pages(t->sc_text);
+    free_pages(t->sc_glyphs);
     free(t->sc_entries);
     free(t->sh_offs);
     free(t->sh_advs);
@@ -769,7 +809,7 @@ void ui_text_destroy(UiText *t) {
     free(t->sh_cmap);
     free(t->u16_buf);
     free(t->scratch);
-    free(t->atlas);
+    free_pages(t->atlas);
     free(t);
 }
 
@@ -861,8 +901,8 @@ static const GlyphEntry *raster_glyph(UiText *t, IDWriteFontFace *face, uint16_t
     uint32_t ix = GLYPH_CAP;
     for (uint32_t probe = 0u; probe < 64u; probe++) {
         uint32_t i = (home + probe) & (GLYPH_CAP - 1u);
-        if (!t->glyphs[i].used) { ix = i; break; }
         if (t->glyphs[i].key == key) return &t->glyphs[i];
+        if (t->glyphs[i].key == 0uLL) { ix = i; break; }
     }
     if (ix == GLYPH_CAP) {
         t->atlas_full = true;
@@ -899,7 +939,7 @@ static const GlyphEntry *raster_glyph(UiText *t, IDWriteFontFace *face, uint16_t
         &analysis
     );
     if (FAILED(hr) || !analysis) {
-        *e = (GlyphEntry){ .key = key, .used = true };
+        *e = (GlyphEntry){ .key = key };
         return e;
     }
 
@@ -909,7 +949,7 @@ static const GlyphEntry *raster_glyph(UiText *t, IDWriteFontFace *face, uint16_t
     int32_t bh = bounds.bottom - bounds.top;
     if (FAILED(hr) || bw <= 0 || bh <= 0 || (uint32_t)bw > GLYPH_MAX_PX || (uint32_t)bh > GLYPH_MAX_PX) {
         DW_RELEASE(analysis);
-        *e = (GlyphEntry){ .key = key, .used = true };
+        *e = (GlyphEntry){ .key = key };
         return e;
     }
     uint32_t gw = (uint32_t)bw;
@@ -917,7 +957,7 @@ static const GlyphEntry *raster_glyph(UiText *t, IDWriteFontFace *face, uint16_t
     hr = analysis->lpVtbl->CreateAlphaTexture(analysis, DWRITE_TEXTURE_ALIASED_1x1, &bounds, t->scratch, gw * gh);
     DW_RELEASE(analysis);
     if (FAILED(hr)) {
-        *e = (GlyphEntry){ .key = key, .used = true };
+        *e = (GlyphEntry){ .key = key };
         return e;
     }
 
@@ -931,22 +971,23 @@ static const GlyphEntry *raster_glyph(UiText *t, IDWriteFontFace *face, uint16_t
         return NULL;
     }
     uint32_t ax = t->shelf_x, ay = t->shelf_y;
+    if (!commit_pages(t->atlas, &t->atlas_bytes, (size_t)(ay + gh + 1u) * UI_ATLAS_DIM)) return NULL;
     for (uint32_t r = 0u; r < gh; r++) {
         memcpy(t->atlas + (size_t)(ay + r) * UI_ATLAS_DIM + ax, t->scratch + (size_t)r * gw, gw);
     }
     t->shelf_x += gw + 1u;
     if (gh > t->shelf_h) t->shelf_h = gh;
-    if (ay < t->dirty_y0) t->dirty_y0 = ay;
-    if (ay + gh > t->dirty_y1) t->dirty_y1 = ay + gh;
+    // With the empty rows around it, which sampling can reach.
+    if (ay - 1u < t->dirty_y0) t->dirty_y0 = ay - 1u;
+    if (ay + gh + 1u > t->dirty_y1) t->dirty_y1 = ay + gh + 1u;
+    float inv = 1.0f / (float)UI_ATLAS_DIM;
     *e = (GlyphEntry){
         .key = key,
-        .x = (uint16_t)ax,
-        .y = (uint16_t)ay,
-        .w = (uint16_t)gw,
-        .h = (uint16_t)gh,
+        .uv_pos = ui_f16x2((float)ax * inv, (float)ay * inv),
+        .uv_size = ui_f16x2((float)gw * inv, (float)gh * inv),
+        .size = ui_f16x2((float)gw, (float)gh),
         .bx = (int16_t)bounds.left,
         .by = (int16_t)(-bounds.top), // Y-down bounds.top -> Y-up bitmap_top bearing
-        .used = true,
     };
     return e;
 }
@@ -954,11 +995,74 @@ static const GlyphEntry *raster_glyph(UiText *t, IDWriteFontFace *face, uint16_t
 // -----------------------------------------------------------------------------
 // UTF-16 shaping via IDWriteFontFallback::MapCharacters + IDWriteTextAnalyzer
 // -----------------------------------------------------------------------------
+// Characters that map one to one onto glyphs of the base font when that font has them.
+static bool is_plain_char(WCHAR c) {
+    return (c >= 0x20 && c < 0x7F) || (c >= 0xA1 && c < 0x250 && c != 0xAD) || (c >= 0x2500 && c < 0x25A0);
+}
+
 static uint32_t quantize_em_q4(float em_px) {
     float q4 = roundf(em_px * 4.0f);
     if (q4 < 24.0f) q4 = 24.0f;
     if (q4 > 65535.0f) q4 = 65535.0f;
     return (uint32_t)q4;
+}
+
+// Shapes the start of `w` without the full DirectWrite pipeline. Only for monospaced fonts, which
+// have no kerning, and text that DirectWrite reports as simple, so ligatures still work. Returns
+// the characters handled. Zero means the first `*complex` ones need full shaping, without looking
+// for a fallback font when `*own_face` is set.
+static uint32_t shape_simple(
+    UiText *t, const FaceSlot *slot, const WCHAR *w, uint32_t len, uint32_t base,
+    float em_px, uint32_t out_n, float *total_w, uint32_t *complex, bool *own_face
+) {
+    *complex = len;
+    *own_face = false;
+    if (!t->analyzer1 || !slot->mono || slot->metrics.designUnitsPerEm == 0u) return 0u;
+    uint32_t n = 0u;
+    while (n < len && is_plain_char(w[n])) n++;
+    // The last one may combine with what follows it.
+    if (n > 0u && n < len) n--;
+    if (n == 0u) {
+        // Full shaping up to the next plain pair.
+        uint32_t c = 1u;
+        while (c < len && !(is_plain_char(w[c]) && (c + 1u == len || is_plain_char(w[c + 1u])))) c++;
+        *complex = c;
+        return 0u;
+    }
+    if (n > SHAPE_CAP - out_n) n = SHAPE_CAP - out_n;
+    if (n > 256u) n = 256u;
+    UINT16 gids[256];
+    DWRITE_GLYPH_METRICS gm[256];
+    BOOL simple = FALSE;
+    UINT32 read = 0u;
+    if (FAILED(t->analyzer1->lpVtbl->GetTextComplexity(t->analyzer1, w, n, slot->face, &simple, &read, gids)) || read == 0u) return 0u;
+    if (read > n) read = n;
+    *complex = read;
+    if (!simple) {
+        UINT32 cps[256];
+        for (uint32_t i = 0u; i < read; i++) cps[i] = w[i];
+        *own_face = SUCCEEDED(slot->face->lpVtbl->GetGlyphIndices(slot->face, cps, read, gids));
+        for (uint32_t i = 0u; i < read; i++) *own_face = *own_face && gids[i] != 0u;
+        return 0u;
+    }
+    if (FAILED(slot->face->lpVtbl->GetDesignGlyphMetrics(slot->face, gids, read, gm, FALSE))) return 0u;
+    uint32_t em_q4 = quantize_em_q4(em_px);
+    float unit = (float)em_q4 * 0.25f / (float)slot->metrics.designUnitsPerEm;
+    uint32_t done = 0u;
+    for (; done < read && gids[done] != 0u; done++) {
+        float adv = (float)gm[done].advanceWidth * unit;
+        t->shaped[out_n + done] = (ShapedGlyph){
+            .face = slot->face,
+            .face_id = slot->face_id,
+            .gid = gids[done],
+            .em_q4 = em_q4,
+            .u16_cluster = (base + done) | (w[done] == L' ' ? UI_CLUSTER_SPACE : 0u),
+            .adv = adv,
+        };
+        *total_w += adv;
+    }
+    if (done == 0u) *complex = 1u; // The base font lacks this one.
+    return done;
 }
 
 static uint32_t shape_utf16(
@@ -979,15 +1083,25 @@ static uint32_t shape_utf16(
 
     uint32_t pos = 0u;
     while (pos < wlen && out_n < SHAPE_CAP) {
+        uint32_t part = wlen - pos;
+        bool own_face = false;
+        if (intern_faces && slot->face_id != 0u) {
+            uint32_t done = shape_simple(t, slot, wstr + pos, wlen - pos, pos, base_em_px, out_n, &total_w, &part, &own_face);
+            if (done > 0u) {
+                out_n += done;
+                pos += done;
+                continue;
+            }
+        }
         UINT32 mapped_len = 0u;
         IDWriteFont *mapped_font = NULL;
         FLOAT mapped_scale = 1.0f;
         IDWriteFontFace *run_face = NULL;
         bool release_run_face = false;
 
-        if (base_family != NULL) {
+        if (base_family != NULL && !own_face) {
             HRESULT hr = t->fallback->lpVtbl->MapCharacters(
-                t->fallback, &src.iface, pos, wlen - pos,
+                t->fallback, &src.iface, pos, part,
                 base_col, base_family, slot->weight,
                 slot->style, DWRITE_FONT_STRETCH_NORMAL,
                 &mapped_len, &mapped_font, &mapped_scale
@@ -1000,18 +1114,18 @@ static uint32_t shape_utf16(
                     DW_RELEASE(mapped_font);
                 }
             } else {
-                mapped_len = wlen - pos;
+                mapped_len = part;
                 mapped_scale = 1.0f;
             }
         } else {
-            mapped_len = wlen - pos;
+            mapped_len = part;
             mapped_scale = 1.0f;
         }
 
         if (!run_face) {
             run_face = slot->face;
             mapped_scale = 1.0f;
-            if (mapped_len == 0u) mapped_len = wlen - pos;
+            if (mapped_len == 0u) mapped_len = part;
         }
 
         uint16_t run_face_id = intern_faces ? intern_face(t, run_face, NULL) : 0u;
@@ -1021,7 +1135,7 @@ static uint32_t shape_utf16(
         float run_em_quant = (float)run_em_q4 * 0.25f;
 
         // Analyze and shape scripts inside [pos, pos + mapped_len), chunking on SCRIPT_CAP overflow.
-        if (mapped_len > wlen - pos) mapped_len = wlen - pos;
+        if (mapped_len > part) mapped_len = part;
         uint32_t seg_pos = pos;
         uint32_t seg_end = pos + mapped_len;
         while (seg_pos < seg_end && out_n < SHAPE_CAP) {
@@ -1178,6 +1292,10 @@ static uint32_t shape_cached(
             clear_shape_cache(t);
             empty_ix = home & (SHAPE_CACHE_SLOTS - 1u);
         }
+        if (!commit_pages(t->sc_text, &t->sc_text_bytes, (size_t)t->sc_text_used + utf8_len)
+            || !commit_pages(t->sc_glyphs, &t->sc_glyph_bytes, (size_t)(t->sc_glyph_used + n) * sizeof(ShapedGlyph))) {
+            return n;
+        }
         uint32_t t_off = t->sc_text_used;
         uint32_t g_off = t->sc_glyph_used;
         memcpy(t->sc_text + t_off, utf8, utf8_len);
@@ -1201,6 +1319,19 @@ static uint32_t shape_cached(
     return n;
 }
 
+// Inline floor and round: Windows builds call the C library for each. Larger values have no fraction.
+static inline float floor_px(float x) {
+    if (!(fabsf(x) < 8388608.0f)) return x;
+    float r = (float)(int32_t)x;
+    return r > x ? r - 1.0f : r;
+}
+
+static inline float round_px(float x) {
+    if (!(fabsf(x) < 8388608.0f)) return x;
+    float r = (float)(int32_t)x, frac = x - r;
+    return frac >= 0.5f ? r + 1.0f : (frac <= -0.5f ? r - 1.0f : r);
+}
+
 typedef struct EmitCtx {
     blood_f16x4 color;
     uint32_t    clip_ix;
@@ -1212,13 +1343,12 @@ typedef struct EmitCtx {
 
 static void emit_glyph(UiText *t, EmitCtx *em, IDWriteFontFace *face, uint16_t face_id, uint32_t em_q4, uint16_t gid, float gx, float base_px, float dy) {
     if (em->n >= em->cap || !isfinite(gx) || !isfinite(base_px) || !isfinite(dy)) return;
-    float fl = floorf(gx);
-    uint32_t subbin = (uint32_t)floorf((gx - fl) * 4.0f) & 3u;
+    float fl = floor_px(gx);
+    uint32_t subbin = (uint32_t)((gx - fl) * 4.0f) & 3u;
     const GlyphEntry *e = raster_glyph(t, face, face_id, em_q4, gid, subbin);
-    if (!e || e->w == 0u || e->h == 0u) return;
-    float inv = 1.0f / (float)UI_ATLAS_DIM;
+    if (!e || ui_f16_lane(&e->size, 0u) == 0.0f) return; // A blank glyph, such as a space.
     GlyphInst *g = &em->out[em->n++];
-    float snap_y = roundf(base_px - dy);
+    float snap_y = round_px(base_px - dy);
     g->pos = (blood_f32x2){ fl + (float)e->bx, snap_y - (float)e->by };
     if (em->shift_x != 0.0f || em->shift_y != 0.0f || em->loose != 0.0f) {
         g->pos = (blood_f32x2){
@@ -1228,11 +1358,13 @@ static void emit_glyph(UiText *t, EmitCtx *em, IDWriteFontFace *face, uint16_t f
     }
     if (em->zoom != 1.0f || em->zoom_y != 1.0f) {
         g->pos = (blood_f32x2){ g->pos[0] * em->zoom, g->pos[1] * em->zoom_y };
+        g->size = ui_f16x2(ui_f16_lane(&e->size, 0u) * em->zoom, ui_f16_lane(&e->size, 1u) * em->zoom_y);
+    } else {
+        g->size = e->size;
     }
     g->color = em->color;
-    g->size = ui_f16x2(e->w * em->zoom, e->h * em->zoom_y);
-    g->uv_pos = ui_f16x2((float)e->x * inv, (float)e->y * inv);
-    g->uv_size = ui_f16x2((float)e->w * inv, (float)e->h * inv);
+    g->uv_pos = e->uv_pos;
+    g->uv_size = e->uv_size;
     g->clip_ix = em->clip_ix;
 }
 
@@ -1507,21 +1639,22 @@ bool ui_text_take_dirty(UiText *t, uint32_t *y0, uint32_t *y1) {
     return true;
 }
 
+uint64_t ui_text_atlas_epoch(const UiText *t) {
+    return t ? t->atlas_epoch : 0uLL;
+}
+
 const uint8_t *ui_text_atlas(const UiText *t) {
     return t ? t->atlas : NULL;
+}
+
+uint32_t ui_text_atlas_rows(const UiText *t) {
+    return t ? (uint32_t)(t->atlas_bytes / UI_ATLAS_DIM) : 0u;
 }
 
 void ui_text_mark_all_dirty(UiText *t) {
     if (!t) return;
     t->dirty_y0 = 0u;
-    t->dirty_y1 = UI_ATLAS_DIM;
-}
-
-void ui_text_mark_dirty_range(UiText *t, uint32_t y0, uint32_t y1) {
-    if (!t || y1 <= y0) return;
-    if (y1 > UI_ATLAS_DIM) y1 = UI_ATLAS_DIM;
-    if (y0 < t->dirty_y0) t->dirty_y0 = y0;
-    if (y1 > t->dirty_y1) t->dirty_y1 = y1;
+    t->dirty_y1 = ui_text_atlas_rows(t);
 }
 
 void ui_text_shape_stats(const UiText *t, uint64_t *hits, uint64_t *misses) {

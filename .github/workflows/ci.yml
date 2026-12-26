@@ -1330,7 +1330,7 @@ jobs:
           blood --db "$RUNNER_TEMP/seed-check-db" load --stage-only .
 
   # Builds the ui-preview Wasm module and runs its replay harness, the host C header test, the
-  # Windows DXIL manifest check, and the pkg/ui* headless Blood tests on the PR's Stage-1 compiler.
+  # Windows DXBC manifest check, and the pkg/ui* headless Blood tests on the PR's Stage-1 compiler.
   ui-preview:
     name: ui-preview (wasm32 build + replay, Linux)
     needs: [scope, stage1-build]
@@ -1372,10 +1372,10 @@ jobs:
           set -euo pipefail
           clang-23 -std=c23 -Wall -Wextra -Wshadow -Werror -pthread -Ipkg/ui pkg/ui/ui_host_table_test.c -o "$RUNNER_TEMP/ui_host_table_test"
           "$RUNNER_TEMP/ui_host_table_test"
-      - name: Check Windows DXIL shader manifest
+      - name: Check Windows DXBC shader manifest
         run: |
           set -euo pipefail
-          sh pkg/ui/win/build-dxil.sh --check
+          sh pkg/ui/win/build-dxbc.sh --check
       - name: Build ui-preview Wasm module and run replay
         run: |
           set -euo pipefail

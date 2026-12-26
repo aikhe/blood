@@ -607,7 +607,7 @@ jobs:
           }
           $global:LASTEXITCODE = 0
 
-      - name: WARP D3D12 + debug layer UI tests (win_shell_tests & window_host_tests)
+      - name: WARP D3D11 + debug layer UI tests (win_shell_tests & window_host_tests)
         if: steps.preflight.outputs.has_seed == 'true'
         timeout-minutes: 15
         run: |

@@ -1,6 +1,6 @@
-// Live headless D3D12 + DirectWrite smoke judge for pkg/ui/win/ (smoke_win.c):
+// Live headless D3D11 + DirectWrite smoke judge for pkg/ui/win/ (smoke_win.c):
 // Compiles cleanly with clang.exe -std=c23 -Wall -Wextra -Werror against Windows SDK libs ONLY
-// (d3d12.lib, dxgi.lib, dwrite.lib, ole32.lib, dxguid.lib, user32.lib, gdi32.lib) — 0 external DLLs.
+// (d3d11.lib, dxgi.lib, dwrite.lib, ole32.lib, dxguid.lib, user32.lib, gdi32.lib) — 0 external DLLs.
 //
 // Usage:
 //   smoke_win.exe --headless-render [--warp | --hw | --both] [--png out.png] [--frames N]
@@ -194,7 +194,7 @@ static bool test_odd_width_257x193(bool prefer_warp) {
     imgs[1].image = UI_IMAGE_EXTERNAL | 1u;
 
     // DirectWrite text run at bottom.
-    static const char msg[] = "D3D12 Odd-257";
+    static const char msg[] = "D3D11 Odd-257";
     TextRun tr = make_run(10.0f, 158.0f, 230.0f, 28.0f, 0u, (uint32_t)(sizeof(msg) - 1u), 16u, 0u);
 
     ui_gpu_render(g, quads, 7u, &tri, 1u, &tr, 1u, (const uint8_t *)msg, sizeof(msg) - 1u, strokes, 2u, imgs, 2u, clips, 1u, 0.0f, 0u);
@@ -270,7 +270,7 @@ static bool test_odd_width_257x193(bool prefer_warp) {
 
     bool ok = dims_ok && red_ok && blue_edge_ok && vib_ok && clip_quad_ok && ov_ok &&
               tri_ok && stroke_ok && img_ok && ext_px_ok && text_ok && clr_ext && dbg_errs == 0uLL;
-    printf("smoke_win[257x193,%s]: dims=%d red=%d odd_edge=%d vibrancy=%d clip_q=%d overlay=%d tri=%d stroke=%d img=%d ext=%d text=%d d3d12_errs=%llu -> %s\n",
+    printf("smoke_win[257x193,%s]: dims=%d red=%d odd_edge=%d vibrancy=%d clip_q=%d overlay=%d tri=%d stroke=%d img=%d ext=%d text=%d d3d11_errs=%llu -> %s\n",
            is_warp ? "WARP" : "HW",
            dims_ok, red_ok, blue_edge_ok, vib_ok, clip_quad_ok, ov_ok, tri_ok, stroke_ok, img_ok, ext_px_ok, text_ok,
            (unsigned long long)dbg_errs, ok ? "ok" : "FAILED");
@@ -411,7 +411,7 @@ static bool test_text_shift_and_multiframe(bool prefer_warp, const char *png_pat
 
     bool ok = fam_ok && file_ok && !miss_ok && meas_ok && cache_ok && rd_ok && png_ok && dbg_errs == 0uLL &&
               title_px > 400u && geo_px > 150u && file_px > 150u && fb_px > 150u && ttf_cjk_px > 100u && shift_ok && rec_ok;
-    printf("smoke_win[text,%s]: fam=%d file=%d miss=%d meas=%d(%.1f,%.1f,%.1f) user_meas=%d cache=%d(hits=%llu,reshapes=%llu) frames=%u avg_us=%llu title=%zu geo=%zu ttf=%zu ttf_cjk=%zu fb=%zu shift=%s(%.3f,%.3f) rec=%d d3d12_errs=%llu -> %s\n",
+    printf("smoke_win[text,%s]: fam=%d file=%d miss=%d meas=%d(%.1f,%.1f,%.1f) user_meas=%d cache=%d(hits=%llu,reshapes=%llu) frames=%u avg_us=%llu title=%zu geo=%zu ttf=%zu ttf_cjk=%zu fb=%zu shift=%s(%.3f,%.3f) rec=%d d3d11_errs=%llu -> %s\n",
            is_warp ? "WARP" : "HW",
            fam_ok, file_ok, !miss_ok, meas_ok, w1, w2, w3, user_meas_ok, cache_ok,
            (unsigned long long)warm_hits, (unsigned long long)warm_reshapes, num_frames,
@@ -419,6 +419,22 @@ static bool test_text_shift_and_multiframe(bool prefer_warp, const char *png_pat
            title_px, geo_px, file_px, ttf_cjk_px, fb_px, shift_ok ? "ok" : "FAILED", sx - rx, sy - ry, rec_ok,
            (unsigned long long)dbg_errs, ok ? "ok" : "FAILED");
     return ok;
+}
+
+// Handle count once it holds still for 200 ms: the driver's own threads come and go after a device is
+// created or released, sooner or later depending on load.
+static BOOL settled_handle_count(DWORD *count) {
+    DWORD seen = 0u;
+    if (!GetProcessHandleCount(GetCurrentProcess(), &seen)) return FALSE;
+    for (int still = 0, tries = 0; still < 10 && tries < 150; tries++) {
+        DWORD now = 0u;
+        Sleep(20u);
+        if (!GetProcessHandleCount(GetCurrentProcess(), &now)) return FALSE;
+        still = now == seen ? still + 1 : 0;
+        seen = now;
+    }
+    *count = seen;
+    return TRUE;
 }
 
 static bool test_zero_handle_leaks(bool prefer_warp) {
@@ -433,7 +449,7 @@ static bool test_zero_handle_leaks(bool prefer_warp) {
     }
 
     DWORD h_before = 0u, h_after = 0u;
-    GetProcessHandleCount(GetCurrentProcess(), &h_before);
+    settled_handle_count(&h_before);
     for (int cycle = 0; cycle < 5; cycle++) {
         UiGpu *g = ui_gpu_create(&surf, 257u, 193u, 1.0f);
         if (!g) return false;
@@ -448,7 +464,7 @@ static bool test_zero_handle_leaks(bool prefer_warp) {
         }
         ui_gpu_destroy(g);
     }
-    GetProcessHandleCount(GetCurrentProcess(), &h_after);
+    settled_handle_count(&h_after);
     int32_t delta = (int32_t)h_after - (int32_t)h_before;
     bool ok = (delta == 0);
     printf("smoke_win[leaks,%s]: handles_before=%lu handles_after=%lu delta=%d -> %s\n",
@@ -496,7 +512,7 @@ static bool test_dcomp_resize_zero_handle_leaks(bool prefer_warp) {
         if (!resize_ok || ui_gpu_device_removed_count(g) != 0uLL) break;
     }
     DWORD h_before = 0u, h_after = 0u;
-    if (!GetProcessHandleCount(GetCurrentProcess(), &h_before)) {
+    if (!settled_handle_count(&h_before)) {
         fprintf(stderr, "smoke_win[dcomp_resize,%s]: GetProcessHandleCount(before) failed (err=%lu)\n",
                 is_warp ? "WARP" : "HW", (unsigned long)GetLastError());
         ui_gpu_destroy(g);
@@ -509,7 +525,7 @@ static bool test_dcomp_resize_zero_handle_leaks(bool prefer_warp) {
         resize_ok = ui_gpu_resize(g, w, h, 1.0f) && resize_ok;
         if (!resize_ok || ui_gpu_device_removed_count(g) != 0uLL) break;
     }
-    if (!GetProcessHandleCount(GetCurrentProcess(), &h_after)) {
+    if (!settled_handle_count(&h_after)) {
         fprintf(stderr, "smoke_win[dcomp_resize,%s]: GetProcessHandleCount(after) failed (err=%lu)\n",
                 is_warp ? "WARP" : "HW", (unsigned long)GetLastError());
         ui_gpu_destroy(g);
@@ -520,7 +536,7 @@ static bool test_dcomp_resize_zero_handle_leaks(bool prefer_warp) {
     int64_t delta = (int64_t)h_after - (int64_t)h_before;
     ui_gpu_destroy(g);
     bool ok = resize_ok && waitable_ok && (delta <= 0) && (dbg_errs == 0uLL) && (dev_rem == 0uLL);
-    printf("smoke_win[dcomp_resize,%s]: ok=%d waitable=%d(%d) handles_before=%lu handles_after=%lu delta=%lld d3d12_errs=%llu dev_rem=%llu -> %s\n",
+    printf("smoke_win[dcomp_resize,%s]: ok=%d waitable=%d(%d) handles_before=%lu handles_after=%lu delta=%lld d3d11_errs=%llu dev_rem=%llu -> %s\n",
            is_warp ? "WARP" : "HW", resize_ok, waitable_ok, fh0 != NULL ? 1 : 0, (unsigned long)h_before, (unsigned long)h_after,
            (long long)delta, (unsigned long long)dbg_errs, (unsigned long long)dev_rem, ok ? "ok" : "FAILED");
     return ok;
@@ -531,7 +547,7 @@ static bool test_dcomp_resize_zero_handle_leaks(bool prefer_warp) {
 //    on the new generation, then B automatically migrates to the new generation and renders cleanly.
 // 2) Open C and D concurrently; recover C -> destroy D without rendering D again (verifying D's
 //    old UiWinShared ref stays alive until D drops it, with zero UAF / zero cross-device fence
-//    signaling), then render C and destroy C -> verify d3d12_errs == 0 and handles_delta == 0.
+//    signaling), then render C and destroy C -> verify d3d11_errs == 0 and handles_delta == 0.
 static bool test_two_window_shared_recovery(bool prefer_warp) {
     UiWinSurface surf = { .kind = UI_WIN_SURFACE_HEADLESS, .hwnd = NULL, .prefer_warp = prefer_warp };
     const uint32_t W = 129u, H = 97u;
@@ -539,13 +555,13 @@ static bool test_two_window_shared_recovery(bool prefer_warp) {
     uint8_t *buf = calloc(1u, nbytes);
     if (!buf) return false;
 
-    // Warm-up so initial DXGI/D3D12 thread-pool handles are stable before handle count measurement.
+    // Warm-up so initial DXGI/D3D11 thread-pool handles are stable before handle count measurement.
     UiGpu *warm = ui_gpu_create(&surf, 64u, 64u, 1.0f);
     if (!warm) { free(buf); return false; }
     ui_gpu_destroy(warm);
 
     DWORD h_before = 0u, h_after = 0u;
-    GetProcessHandleCount(GetCurrentProcess(), &h_before);
+    settled_handle_count(&h_before);
 
     bool ok_a = false, ok_b = false, ok_cd = false;
     uint64_t dbg_errs = 0uLL;
@@ -605,12 +621,12 @@ static bool test_two_window_shared_recovery(bool prefer_warp) {
     ui_gpu_destroy(d);
     ui_gpu_destroy(c);
 
-    GetProcessHandleCount(GetCurrentProcess(), &h_after);
+    settled_handle_count(&h_after);
     int32_t delta = (int32_t)h_after - (int32_t)h_before;
     free(buf);
 
     bool ok = ok_a && ok_b && ok_cd && dbg_errs == 0uLL && delta == 0;
-    printf("smoke_win[2win_rec,%s]: a=%d b=%d cd=%d d3d12_errs=%llu handles_delta=%d -> %s\n",
+    printf("smoke_win[2win_rec,%s]: a=%d b=%d cd=%d d3d11_errs=%llu handles_delta=%d -> %s\n",
            prefer_warp ? "WARP" : "HW", ok_a, ok_b, ok_cd, (unsigned long long)dbg_errs, delta,
            ok ? "ok" : "FAILED");
     return ok;
@@ -659,7 +675,7 @@ static bool test_unicode_png_path(bool prefer_warp) {
     ui_gpu_destroy(g);
 
     bool ok = save_ok && sig_ok && bad_utf8_rejected && (errs == 0uLL);
-    printf("smoke_win[unicode_png,%s]: save=%d sig=%d bad_utf8=%d d3d12_errs=%llu -> %s\n",
+    printf("smoke_win[unicode_png,%s]: save=%d sig=%d bad_utf8=%d d3d11_errs=%llu -> %s\n",
            is_warp ? "WARP" : "HW", save_ok, sig_ok, bad_utf8_rejected,
            (unsigned long long)errs, ok ? "ok" : "FAILED");
     return ok;
@@ -714,7 +730,7 @@ static bool test_tdr_backoff(void) {
     bool ok = f1 && bo1 == 50000uLL && cnt1 == 1uLL && cnt1_after == 1uLL
            && bo2 == 100000uLL && cnt2 == 2uLL && cnt2_after == 2uLL
            && bo_after_1 == 100000uLL && bo_rec == 0uLL && green && errs == 0uLL;
-    printf("smoke_win[tdr_backoff]: bo1=%llu bo2=%llu bo_rec=%llu bo1st=%llu cnts=%llu/%llu/%llu green=%d d3d12_errs=%llu -> %s\n",
+    printf("smoke_win[tdr_backoff]: bo1=%llu bo2=%llu bo_rec=%llu bo1st=%llu cnts=%llu/%llu/%llu green=%d d3d11_errs=%llu -> %s\n",
            (unsigned long long)bo1, (unsigned long long)bo2, (unsigned long long)bo_rec,
            (unsigned long long)bo_after_1,
            (unsigned long long)cnt1_after, (unsigned long long)cnt2_after, (unsigned long long)cnt2,
@@ -757,7 +773,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     if (enable_debug) {
-        (void)SetEnvironmentVariableA("BLOOD_UI_D3D12_DEBUG", "1");
+        (void)SetEnvironmentVariableA("BLOOD_UI_D3D11_DEBUG", "1");
     }
 
     (void)CoInitializeEx(NULL, COINIT_MULTITHREADED);

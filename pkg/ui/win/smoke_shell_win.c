@@ -1,10 +1,10 @@
 // Live empirical judge for Blood's Windows native shell (pkg/ui/win/shell_win.c + uia_win.c):
-// Exercises all 43 blood_ui_* exports, offscreen D3D12 present & readback, DirectWrite text
+// Exercises all 43 blood_ui_* exports, offscreen D3D11 present & readback, DirectWrite text
 // measurement, IMM32 cursor, C23 UI Automation COM provider (QueryInterface / GetPropertyValue /
 // Navigate / ElementProviderFromPoint / GetFocus / IInvokeProvider::Invoke / SetFocus),
 // synthetic VK_* -> UI_KEY_* + WM_CHAR UTF-16 surrogate pairs, Win32 Clipboard UTF-8 round-trip,
 // cross-thread zero-polling wake (PostMessageW / wake event), live hidden Win32 + DirectComposition
-// + DWM window lifecycle, and zero leaked Win32 handles (d3d12_errs=0).
+// + DWM window lifecycle, and zero leaked Win32 handles (d3d11_errs=0).
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -354,7 +354,8 @@ static bool test_offscreen_shell_and_43_symbols(void) {
                 uint32_t n_ital = ui_text_shape(t_ital, &tr, 1u, probe_ch, 1u, false, g_ital, 0u, 4u, c_ital, &cn_ital, 4u, 0u);
                 const uint8_t *a_reg = ui_text_atlas(t_reg);
                 const uint8_t *a_ital = ui_text_atlas(t_ital);
-                size_t span = (size_t)UI_ATLAS_DIM * 64u;
+                uint32_t rows_reg = ui_text_atlas_rows(t_reg), rows_ital = ui_text_atlas_rows(t_ital);
+                size_t span = (size_t)UI_ATLAS_DIM * (rows_reg < rows_ital ? rows_reg : rows_ital);
                 bool ital_nonzero = false;
                 if (a_ital) {
                     for (size_t bi = 0u; bi < span; bi++) {
@@ -499,7 +500,7 @@ static bool test_offscreen_shell_and_43_symbols(void) {
            && theme_ok && hk_ok && priv_ok && origin_ok && scale_ok && min_ok && live_ok && ime_ok && a11y_ok
            && cur_ok && stubs_ok && wake_ok && close_reentry_ok && aba_ok && (d3d_errs == 0uLL);
 
-    printf("smoke_shell_win[offscreen]: caps=%d px=%d scale75=%d text=%.1f font=%d img=%d ext=%d live=%d ime=%d wake=%d(%llums) theme=%d close=%d aba=%d d3d12_errs=%llu -> %s\n",
+    printf("smoke_shell_win[offscreen]: caps=%d px=%d scale75=%d text=%.1f font=%d img=%d ext=%d live=%d ime=%d wake=%d(%llums) theme=%d close=%d aba=%d d3d11_errs=%llu -> %s\n",
            caps_ok, px_ok, scale_75_ok, (double)w_txt, font_ok, img_ok, ext_ok, live_ok, ime_ok, wake_ok,
            (unsigned long long)elapsed, theme_ok, close_reentry_ok, aba_ok, (unsigned long long)d3d_errs, ok ? "ok" : "FAILED");
     return ok;
@@ -1735,7 +1736,7 @@ static bool test_live_hidden_win32_dcomp_and_leaks(void) {
 
     // Headless shells skip STA COM / HWND and may be adopted, polled, and closed from another
     // thread when externally serialized; 18 sequential transfers exceed UI_MAX_WINDOWS (16)
-    // without exhausting slots. Run after h_after so one-time GPU/D3D12 handle caching stays out
+    // without exhausting slots. Run after h_after so one-time GPU/D3D11 handle caching stays out
     // of handles_delta.
     bool headless_xfer_ok = true;
     {
@@ -1885,7 +1886,7 @@ static bool test_live_hidden_win32_dcomp_and_leaks(void) {
            && off_thread_close_ok && off_thread_adopt_ok && headless_xfer_ok
            && theme_dwm_ok && open_close_ok && anim_pace_ok && key_parity_ok
            && leak_ok && (d3d_errs == 0uLL);
-    printf("smoke_shell_win[win32_dcomp]: disp=%d(scale=%.2f) pre_dims=%d dwm=%d off=%d utf8_png=%d menu=%d clickthrough=%d wake=%d(%llums) wm_borrow=%d sibling=%d f11_live=%d f11_toggle=%d off_close=%d off_adopt=%d headless_xfer=%d theme_dwm=%d open_close=%d anim_pace=%d key_parity=%d handles_delta=%lld d3d12_errs=%llu -> %s\n",
+    printf("smoke_shell_win[win32_dcomp]: disp=%d(scale=%.2f) pre_dims=%d dwm=%d off=%d utf8_png=%d menu=%d clickthrough=%d wake=%d(%llums) wm_borrow=%d sibling=%d f11_live=%d f11_toggle=%d off_close=%d off_adopt=%d headless_xfer=%d theme_dwm=%d open_close=%d anim_pace=%d key_parity=%d handles_delta=%lld d3d11_errs=%llu -> %s\n",
            disp_ok, (double)dm_win.scale, pre_dims_ok, dwm_ok, off_ok, utf8_png_ok, menu_ok, clickthrough_ok, wake_ok, (unsigned long long)elapsed,
            wm_borrow_ok, sibling_close_ok, f11_live_close_ok, f11_toggle_ok, off_thread_close_ok, off_thread_adopt_ok, headless_xfer_ok, theme_dwm_ok, open_close_ok, anim_pace_ok, key_parity_ok,
            (long long)h_delta, (unsigned long long)d3d_errs, ok ? "ok" : "FAILED");

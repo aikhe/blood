@@ -162,7 +162,7 @@ pub fn RenderQueue.land(mut q: RenderQueue, token: u64) -> bool {
 }
 
 /// The native renderer retains the sampled generation (Metal command
-/// buffer ownership, D3D12 fences). Check each token independently on the
+/// buffer ownership, D3D11 queries). Check each token independently on the
 /// UI thread.
 priv fn RenderQueue.drain(mut q: RenderQueue, handle: u64) needs { ui.WindowHost } {
     let i: u64 = 0

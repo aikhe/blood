@@ -186,6 +186,12 @@ static const GUID UI_IID_IDWriteFactory3 = {
 static const GUID UI_IID_IDWriteFontSetBuilder1 = {
     0x3FF7715F, 0x3CDC, 0x4DC6, { 0x9B, 0x72, 0xEC, 0x56, 0x21, 0xDC, 0xCA, 0xFD }
 };
+static const GUID UI_IID_IDWriteTextAnalyzer1 = {
+    0x80DAD800, 0xE21F, 0x4E83, { 0x96, 0xCE, 0xBF, 0xCC, 0xE5, 0x00, 0xDB, 0x7C }
+};
+static const GUID UI_IID_IDWriteFontFace1 = {
+    0xA71EFDB4, 0x9FDB, 0x4838, { 0xAD, 0x90, 0xCF, 0xC3, 0xBE, 0x8C, 0x3D, 0xAF }
+};
 static const GUID UI_IID_IDWriteTextAnalysisSource = {
     0x688E1A58, 0x5094, 0x47C8, { 0xAD, 0xC8, 0xFB, 0xCE, 0xA6, 0x0A, 0xE9, 0x2B }
 };
@@ -219,6 +225,16 @@ typedef struct IDWriteFontFaceVtbl {
     HRESULT (STDMETHODCALLTYPE *GetGlyphIndices)(IDWriteFontFace *This, const UINT32 *cps, UINT32 n, UINT16 *out); // 11
 } IDWriteFontFaceVtbl;
 struct IDWriteFontFace { const IDWriteFontFaceVtbl *lpVtbl; };
+
+// IDWriteFontFace1 (IsMonospacedFont = slot 22).
+typedef struct IDWriteFontFace1 IDWriteFontFace1;
+typedef struct IDWriteFontFace1Vtbl {
+    DW_IUNKNOWN_VTBL(IDWriteFontFace1);
+    void   *reserved_3_21[19];
+    BOOL    (STDMETHODCALLTYPE *IsMonospacedFont)(IDWriteFontFace1 *This);                             // 22
+} IDWriteFontFace1Vtbl;
+struct IDWriteFontFace1 { const IDWriteFontFace1Vtbl *lpVtbl; };
+_Static_assert(offsetof(IDWriteFontFace1Vtbl, IsMonospacedFont) == 22u * sizeof(void *), "IDWriteFontFace1::IsMonospacedFont slot");
 
 // IDWriteFont (CreateFontFace = slot 13).
 typedef struct IDWriteFontVtbl {
@@ -350,6 +366,19 @@ typedef struct IDWriteTextAnalyzerVtbl {
     );                                                                                                 // 8
 } IDWriteTextAnalyzerVtbl;
 struct IDWriteTextAnalyzer { const IDWriteTextAnalyzerVtbl *lpVtbl; };
+
+// IDWriteTextAnalyzer1 (GetTextComplexity = slot 15).
+typedef struct IDWriteTextAnalyzer1 IDWriteTextAnalyzer1;
+typedef struct IDWriteTextAnalyzer1Vtbl {
+    DW_IUNKNOWN_VTBL(IDWriteTextAnalyzer1);
+    void   *reserved_3_14[12];
+    HRESULT (STDMETHODCALLTYPE *GetTextComplexity)(
+        IDWriteTextAnalyzer1 *This, const WCHAR *text, UINT32 len, IDWriteFontFace *face,
+        BOOL *simple, UINT32 *read, UINT16 *gids
+    );                                                                                                 // 15
+} IDWriteTextAnalyzer1Vtbl;
+struct IDWriteTextAnalyzer1 { const IDWriteTextAnalyzer1Vtbl *lpVtbl; };
+_Static_assert(offsetof(IDWriteTextAnalyzer1Vtbl, GetTextComplexity) == 15u * sizeof(void *), "IDWriteTextAnalyzer1::GetTextComplexity slot");
 
 // IDWriteFontFallback (MapCharacters=3).
 typedef struct IDWriteFontFallbackVtbl {

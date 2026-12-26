@@ -1,10 +1,10 @@
-/// Owned Windows D3D12 + DirectWrite renderer verification (`pkg/ui/win/`):
+/// Owned Windows D3D11 + DirectWrite renderer verification (`pkg/ui/win/`):
 /// - Cross-platform ABI and architecture checks verify `shaders.hlsl` matches `ui_types.h`
-///   byte-for-byte with `f16tof32()` unpacking, `shaders_dxil.inc` embeds all 11 offline DXIL
-///   blobs, and `d3d12_win.c` / `text_win.c` uphold zero-dGPU-wake adapter selection, bounded
-///   descriptor heaps, 256-byte readback pitch alignment, DirectWrite 1x1 grayscale R8 atlas,
+///   byte-for-byte with `f16tof32()` unpacking, `shaders_dxbc.inc` embeds all 11 offline DXBC
+///   blobs, and `d3d11_win.c` / `text_win.c` uphold zero-dGPU-wake adapter selection,
+///   damage-limited frames, a growing atlas, DirectWrite 1x1 grayscale R8 atlas,
 ///   and `DXGI_ERROR_DEVICE_REMOVED` recovery.
-/// - On Windows (`std.os.target_os() == 2u8`), compiles `d3d12_win.c`, `text_win.c`, and
+/// - On Windows (`std.os.target_os() == 2u8`), compiles `d3d11_win.c`, `text_win.c`, and
 ///   `smoke_win.c` with `clang.exe -std=c23 -Wall -Wextra -Wshadow -Werror` against Windows
 ///   SDK libs only and executes `smoke_win.exe --headless-render --both --frames 60` live.
 namespace ui.win_shell_tests
@@ -28,7 +28,7 @@ priv fn win_host_target_flag() -> str {
 
 priv fn win_c_sources() -> Vec<str> {
     [
-        "pkg/ui/win/d3d12_win.c",
+        "pkg/ui/win/d3d11_win.c",
         "pkg/ui/win/text_win.c",
         "pkg/ui/win/shell_win.c",
         "pkg/ui/win/uia_win.c",
@@ -50,10 +50,10 @@ priv fn bin_name(stem: str) -> str {
     s
 }
 
-test "shaders.hlsl matches ui_types.h byte-for-byte with f16tof32 unpacking and shaders_dxil.inc matches its SHA-256 manifest and DXBC containers" {
+test "shaders.hlsl matches ui_types.h byte-for-byte with f16tof32 unpacking and shaders_dxbc.inc matches its SHA-256 manifest and DXBC containers" {
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let hlsl: str = std.sys.Fs.read_text("pkg/ui/win/shaders.hlsl")?
-        let dxil: str = std.sys.Fs.read_text("pkg/ui/win/shaders_dxil.inc")?
+        let dxbc: str = std.sys.Fs.read_text("pkg/ui/win/shaders_dxbc.inc")?
         let c: str = ui.engine.abi_c_header()
         assert c.contains("typedef struct QuadInst {\n    blood_f32x4 rect;\n    blood_f32x4 clip;\n    uint32_t kind;\n    uint32_t flags;\n    blood_f16x4 radii;\n    blood_f16x4 border;\n    blood_f16x4 fill;\n    blood_f16x4 second_ink;\n    blood_f16x4 shadow;\n}")
         assert hlsl.contains("struct QuadInst {\n    float4 rect;\n    float4 clip;\n    uint   kind;\n    uint   flags;\n    uint2  radii;\n    uint2  border;\n    uint2  fill;\n    uint2  second_ink;\n    uint2  shadow;\n};")
@@ -63,22 +63,22 @@ test "shaders.hlsl matches ui_types.h byte-for-byte with f16tof32 unpacking and 
         assert hlsl.contains("struct ImageInst {\n    float4 rect;\n    float4 clip;\n    float4 uv;\n    uint2  tint;\n    uint   image;\n    uint   flags;\n};")
         assert hlsl.contains("f16tof32(")
 
-        // Verify the embedded SHA-256 manifest matches both shaders.hlsl and the DXIL body without dxc.
-        let body_ix = dxil.find("#pragma once") ?? 0u64
+        // Verify the embedded SHA-256 manifest matches both shaders.hlsl and the DXBC body without fxc.
+        let body_ix = dxbc.find("#pragma once") ?? 0u64
         assert body_ix > 0u64
         let hlsl_bytes = std.bytes.of_str(hlsl)
-        let body_bytes = std.bytes.of_str(dxil[body_ix..dxil.len].clone())
+        let body_bytes = std.bytes.of_str(dxbc[body_ix..dxbc.len].clone())
         let src_hex: str = std.enc.hex_32(std.crypto.sha256(hlsl_bytes.view_of()))
         let body_hex: str = std.enc.hex_32(std.crypto.sha256(body_bytes.view_of()))
-        let expected_hdr: str = "// Offline-compiled signed DXIL (Shader Model 6.0) bytecode for pkg/ui/win/shaders.hlsl.\n// Regenerate with sh pkg/ui/win/build-dxil.sh (dxc -T vs_6_0 / ps_6_0 -O3 -WX -Qstrip_debug -Qstrip_reflect).\n// Source SHA-256: ${src_hex}\n// Bytecode SHA-256: ${body_hex}\n// Runtime startup compiles 0 shaders and loads 0 external shader-compiler DLLs.\n"
-        assert dxil[0u64..body_ix] == expected_hdr
+        let expected_hdr: str = "// Offline-compiled DXBC (Shader Model 5.0) bytecode for pkg/ui/win/shaders.hlsl.\n// Regenerate with sh pkg/ui/win/build-dxbc.sh (fxc -T vs_5_0 / ps_5_0 -O3 -WX -Qstrip_debug -Qstrip_reflect).\n// Source SHA-256: ${src_hex}\n// Bytecode SHA-256: ${body_hex}\n// Runtime startup compiles 0 shaders and loads 0 external shader-compiler DLLs.\n"
+        assert dxbc[0u64..body_ix] == expected_hdr
 
-        // Compile and inspect all 11 DXIL byte arrays directly (DXBC magic, length, non-zero signature).
-        let td = std.r#test.TempDir.with_prefix("ui_dxil_check")?
+        // Compile and inspect all 11 DXBC byte arrays directly (DXBC magic, length, non-zero signature).
+        let td = std.r#test.TempDir.with_prefix("ui_dxbc_check")?
         defer std.r#test.TempDir.close_quiet(move td)
-        let cpath: str = td.join("dxil_check.c")?
-        let bpath: str = td.join(bin_name("dxil_check"))?
-        let c_src: str = "#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n#include \"pkg/ui/win/shaders_dxil.inc\"\nstatic bool check_blob(const uint8_t *b, size_t n) {\n    if (n < 28u) return false;\n    if (b[0] != 0x44u || b[1] != 0x58u || b[2] != 0x42u || b[3] != 0x43u) return false;\n    uint32_t sz = (uint32_t)b[24] | ((uint32_t)b[25] << 8) | ((uint32_t)b[26] << 16) | ((uint32_t)b[27] << 24);\n    if ((size_t)sz != n) return false;\n    uint8_t sig_or = 0u;\n    for (size_t i = 4u; i < 20u; i++) sig_or |= b[i];\n    return sig_or != 0u;\n}\nint main(void) {\n    const struct { const uint8_t *p; size_t n; } blobs[11] = {\n        { ui_dxil_quad_vs, sizeof(ui_dxil_quad_vs) },\n        { ui_dxil_quad_fs, sizeof(ui_dxil_quad_fs) },\n        { ui_dxil_vibrancy_fs, sizeof(ui_dxil_vibrancy_fs) },\n        { ui_dxil_tri_vs, sizeof(ui_dxil_tri_vs) },\n        { ui_dxil_tri_fs, sizeof(ui_dxil_tri_fs) },\n        { ui_dxil_glyph_vs, sizeof(ui_dxil_glyph_vs) },\n        { ui_dxil_glyph_fs, sizeof(ui_dxil_glyph_fs) },\n        { ui_dxil_stroke_vs, sizeof(ui_dxil_stroke_vs) },\n        { ui_dxil_stroke_fs, sizeof(ui_dxil_stroke_fs) },\n        { ui_dxil_image_vs, sizeof(ui_dxil_image_vs) },\n        { ui_dxil_image_fs, sizeof(ui_dxil_image_fs) },\n    };\n    for (size_t i = 0u; i < 11u; i++) {\n        if (!check_blob(blobs[i].p, blobs[i].n)) return (int)(i + 1u);\n    }\n    return 0;\n}\n"
+        let cpath: str = td.join("dxbc_check.c")?
+        let bpath: str = td.join(bin_name("dxbc_check"))?
+        let c_src: str = "#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n#include \"pkg/ui/win/shaders_dxbc.inc\"\nstatic bool check_blob(const uint8_t *b, size_t n) {\n    if (n < 28u) return false;\n    if (b[0] != 0x44u || b[1] != 0x58u || b[2] != 0x42u || b[3] != 0x43u) return false;\n    uint32_t sz = (uint32_t)b[24] | ((uint32_t)b[25] << 8) | ((uint32_t)b[26] << 16) | ((uint32_t)b[27] << 24);\n    if ((size_t)sz != n) return false;\n    uint8_t sig_or = 0u;\n    for (size_t i = 4u; i < 20u; i++) sig_or |= b[i];\n    return sig_or != 0u;\n}\nint main(void) {\n    const struct { const uint8_t *p; size_t n; } blobs[11] = {\n        { ui_dxbc_quad_vs, sizeof(ui_dxbc_quad_vs) },\n        { ui_dxbc_quad_fs, sizeof(ui_dxbc_quad_fs) },\n        { ui_dxbc_vibrancy_fs, sizeof(ui_dxbc_vibrancy_fs) },\n        { ui_dxbc_tri_vs, sizeof(ui_dxbc_tri_vs) },\n        { ui_dxbc_tri_fs, sizeof(ui_dxbc_tri_fs) },\n        { ui_dxbc_glyph_vs, sizeof(ui_dxbc_glyph_vs) },\n        { ui_dxbc_glyph_fs, sizeof(ui_dxbc_glyph_fs) },\n        { ui_dxbc_stroke_vs, sizeof(ui_dxbc_stroke_vs) },\n        { ui_dxbc_stroke_fs, sizeof(ui_dxbc_stroke_fs) },\n        { ui_dxbc_image_vs, sizeof(ui_dxbc_image_vs) },\n        { ui_dxbc_image_fs, sizeof(ui_dxbc_image_fs) },\n    };\n    for (size_t i = 0u; i < 11u; i++) {\n        if (!check_blob(blobs[i].p, blobs[i].n)) return (int)(i + 1u);\n    }\n    return 0;\n}\n"
         std.sys.write_text(cpath.clone(), c_src)?
         let built = run_cmd([cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-I.", cpath, "-o", bpath.clone()])?
         assert built.status is std.sys.Exit.Code { code: 0 }
@@ -86,30 +86,29 @@ test "shaders.hlsl matches ui_types.h byte-for-byte with f16tof32 unpacking and 
         assert ran.status is std.sys.Exit.Code { code: 0 }
     }
 }
-test "d3d12_win.c and text_win.c uphold minimum-power adapter selection, bounded heaps, 256B readback pitch, DirectWrite 1x1 grayscale R8 atlas, and device-removed recovery" {
+test "d3d11_win.c and text_win.c uphold minimum-power adapter selection, damage-limited frames, a growing atlas, DirectWrite 1x1 grayscale R8 atlas, and device-removed recovery" {
     provide { std.sys.FsSys, std.sys.SystemFs } {
-        let gpu: str = std.sys.Fs.read_text("pkg/ui/win/d3d12_win.c")?
+        let gpu: str = std.sys.Fs.read_text("pkg/ui/win/d3d11_win.c")?
         let txt: str = std.sys.Fs.read_text("pkg/ui/win/text_win.c")?
         let hdr: str = std.sys.Fs.read_text("pkg/ui/win/ui_win.h")?
         let dw: str = std.sys.Fs.read_text("pkg/ui/win/dwrite_c.h")?
 
-        // Adapter selection: minimum-power + GetDesc1 before D3D12CreateDevice + WARP fallback.
+        // Adapter selection: minimum-power + GetDesc1 before create_device + WARP fallback.
         for row in [
             "IDXGIFactory6_EnumAdapterByGpuPreference(",
             "DXGI_GPU_PREFERENCE_MINIMUM_POWER",
             "IDXGIAdapter1_GetDesc1(",
             "IDXGIFactory6_EnumWarpAdapter(",
             "D3D_FEATURE_LEVEL_11_0",
-            "D3D12_TEXTURE_DATA_PITCH_ALIGNMENT",
             "DXGI_ERROR_DEVICE_REMOVED",
             "CreateSwapChainForComposition",
             "CreateSwapChainForHwnd",
-            ".NumStaticSamplers = 2u",
-            "#define RTV_HEAP_CAP       8u",
-            "ID3D12GraphicsCommandList_DrawInstanced(",
+            "#define ATLAS_MIN_ROWS     128u",
+            "ui_damage_take(",
+            "ID3D11DeviceContext1_DrawInstanced(",
             "typedef struct UiWinShared {",
             "shared_acquire_next(",
-            "ui_text_mark_dirty_range(",
+            "ui_text_atlas_rows(",
             "RECOVER_BACKOFF_MIN_US",
             "next_recover_us",
             "swapchain_gen",
@@ -119,7 +118,7 @@ test "d3d12_win.c and text_win.c uphold minimum-power adapter selection, bounded
         ] {
             assert gpu.contains(row)
         }
-        assert (gpu.find("IDXGIAdapter1_GetDesc1(") ?? 999999) < (gpu.find("D3D12CreateDevice(") ?? 0)
+        assert (gpu.find("IDXGIAdapter1_GetDesc1(") ?? 999999) < (gpu.find("&& create_device(s, adapter)") ?? 0)
         assert !gpu.contains("d3dcompiler") && !gpu.contains("D3DCompile")
 
         // DirectWrite grayscale 1x1 R8 atlas with 4 subbins, 1:1 logical pixel sizing, and custom files.
@@ -151,10 +150,10 @@ test "d3d12_win.c and text_win.c uphold minimum-power adapter selection, bounded
     }
 }
 
-test "Windows D3D12 swapchain paces VSync with a frame-latency waitable handle across create, resize, present, and poll" {
+test "Windows D3D11 swapchain paces VSync with a frame-latency waitable handle across create, resize, present, and poll" {
     provide { std.sys.FsSys, std.sys.SystemFs } {
         let hdr: str = std.sys.Fs.read_text("pkg/ui/win/ui_win.h")?
-        let gpu: str = std.sys.Fs.read_text("pkg/ui/win/d3d12_win.c")?
+        let gpu: str = std.sys.Fs.read_text("pkg/ui/win/d3d11_win.c")?
         let sh: str = std.sys.Fs.read_text("pkg/ui/win/shell_win.c")?
         let sw: str = std.sys.Fs.read_text("pkg/ui/win/smoke_win.c")?
         let ssw: str = std.sys.Fs.read_text("pkg/ui/win/smoke_shell_win.c")?
@@ -167,15 +166,15 @@ test "Windows D3D12 swapchain paces VSync with a frame-latency waitable handle a
             "IDXGISwapChain3_SetMaximumFrameLatency(g->swapchain, SWAPCHAIN_MAX_LATENCY)",
             "IDXGISwapChain3_GetFrameLatencyWaitableObject(g->swapchain)",
             "scd.Flags = 0u;",
-            "bool                        swapchain_waitable;",
-            "bool                        frame_latency_ready;",
-            "HANDLE                      frame_waitable;",
+            " swapchain_waitable;",
+            " frame_latency_ready;",
+            " frame_waitable;",
             "UINT sc_flags = g->swapchain_waitable ? (UINT)DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0u;",
             "DXGI_FORMAT_B8G8R8A8_UNORM, sc_flags",
             "CloseHandle(g->frame_waitable);",
             "release_swapchain(g);",
             "if (!use_offscreen) {\n        wait_frame_latency(g, FRAME_LATENCY_WAIT_MS);\n    }",
-            "if (SUCCEEDED(phr)) {\n            g->frame_latency_ready = false;\n        }",
+            "if (SUCCEEDED(phr)) {\n            g->frame_latency_ready = false;\n",
         ] {
             assert gpu.contains(row)
         }
@@ -224,10 +223,36 @@ test "every C file in pkg/ui/win compiles cleanly under clang -std=c23 -Wall -We
     }
 }
 
-test "the headless Windows D3D12 + DirectWrite renderer passes odd-width 257x193 readback, all 6 PSOs, subpixel TextRun.shift, device-removed recovery, and zero handle leaks on WARP and HW" {
+test "a partly redrawn Windows frame matches a full redraw pixel for pixel on WARP and HW" {
     if std.os.target_os() != 2u8 { return }
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
-        let td = std.r#test.TempDir.with_prefix("ui_win_d3d12_smoke")?
+        let td = std.r#test.TempDir.with_prefix("ui_win_damage")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let exe: str = td.join("smoke_damage.exe")?
+        let argv: Vec<str> = [
+            "clang.exe", "-std=c23", "-O1", "-Wall", "-Wextra", "-Wshadow", "-Werror",
+            "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS",
+            win_host_target_flag(),
+            "-Ipkg/ui", "-Ipkg/ui/mac", "-Ipkg/ui/win",
+            "pkg/ui/win/smoke_damage.c", "pkg/ui/win/text_win.c",
+            "-ld3d11", "-ldxgi", "-ldwrite", "-lole32", "-ldxguid", "-luser32", "-lgdi32",
+            "-o", exe.clone(),
+        ]
+        let built = run_cmd(argv)?
+        assert built.status is std.sys.Exit.Code { code: 0 }
+        let warp = run_cmd([exe.clone(), "60", "3", "1.5", "--warp"])?
+        assert warp.status is std.sys.Exit.Code { code: 0 }
+        assert warp.stdout.contains("wrong=0 d3d11_errs=0 -> ok")
+        let hw = run_cmd([exe, "400", "5"])?
+        assert hw.status is std.sys.Exit.Code { code: 0 }
+        assert hw.stdout.contains("wrong=0 d3d11_errs=0 -> ok")
+    }
+}
+
+test "the headless Windows D3D11 + DirectWrite renderer passes odd-width 257x193 readback, all 6 PSOs, subpixel TextRun.shift, device-removed recovery, and zero handle leaks on WARP and HW" {
+    if std.os.target_os() != 2u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_win_d3d11_smoke")?
         defer std.r#test.TempDir.close_quiet(move td)
         let exe: str = td.join("smoke_win.exe")?
         let png: str = td.join("smoke_win.png")?
@@ -237,24 +262,24 @@ test "the headless Windows D3D12 + DirectWrite renderer passes odd-width 257x193
             win_host_target_flag(),
             "-Ipkg/ui", "-Ipkg/ui/mac", "-Ipkg/ui/win",
             "-DUI_WIN_TEST",
-            "pkg/ui/win/d3d12_win.c", "pkg/ui/win/text_win.c", "pkg/ui/win/smoke_win.c",
-            "-ld3d12", "-ldxgi", "-ldwrite", "-lole32", "-ldxguid", "-luser32", "-lgdi32",
+            "pkg/ui/win/d3d11_win.c", "pkg/ui/win/text_win.c", "pkg/ui/win/smoke_win.c",
+            "-ld3d11", "-ldxgi", "-ldwrite", "-lole32", "-ldxguid", "-luser32", "-lgdi32",
             "-o", exe.clone(),
         ]
         let built = run_cmd(argv)?
         assert built.status is std.sys.Exit.Code { code: 0 }
         let out = run_cmd([exe, "--headless-render", png, "--both", "--debug", "--frames", "60"])?
         assert out.status is std.sys.Exit.Code { code: 0 }
-        assert out.stdout.contains("smoke_win[257x193,WARP]: dims=1 red=1 odd_edge=1 vibrancy=1 clip_q=1 overlay=1 tri=1 stroke=1 img=1 ext=1 text=1 d3d12_errs=0 -> ok")
+        assert out.stdout.contains("smoke_win[257x193,WARP]: dims=1 red=1 odd_edge=1 vibrancy=1 clip_q=1 overlay=1 tri=1 stroke=1 img=1 ext=1 text=1 d3d11_errs=0 -> ok")
         assert out.stdout.contains("user_meas=1 cache=1(")
         assert out.stdout.contains(",reshapes=0)")
         assert out.stdout.contains("ttf_cjk=")
         assert out.stdout.contains("shift=ok(")
-        assert out.stdout.contains("rec=1 d3d12_errs=0 -> ok")
+        assert out.stdout.contains("rec=1 d3d11_errs=0 -> ok")
         assert out.stdout.contains("smoke_win[tdr_backoff]: bo1=50000 bo2=100000 bo_rec=0")
-        assert out.stdout.contains("smoke_win[2win_rec,WARP]: a=1 b=1 cd=1 d3d12_errs=0 handles_delta=0 -> ok")
-        assert out.stdout.contains("smoke_win[unicode_png,WARP]: save=1 sig=1 bad_utf8=1 d3d12_errs=0 -> ok")
-        assert out.stdout.contains("smoke_win[2win_rec,HW]: a=1 b=1 cd=1 d3d12_errs=0 handles_delta=0 -> ok")
+        assert out.stdout.contains("smoke_win[2win_rec,WARP]: a=1 b=1 cd=1 d3d11_errs=0 handles_delta=0 -> ok")
+        assert out.stdout.contains("smoke_win[unicode_png,WARP]: save=1 sig=1 bad_utf8=1 d3d11_errs=0 -> ok")
+        assert out.stdout.contains("smoke_win[2win_rec,HW]: a=1 b=1 cd=1 d3d11_errs=0 handles_delta=0 -> ok")
         assert out.stdout.contains("delta=0 -> ok")
         assert out.stdout.contains("smoke_win: overall -> ok")
     }
@@ -343,7 +368,7 @@ test "shell_win.c and uia_win.c wire DirectComposition, Per-Monitor V2 DPI, DWM 
         assert smoke_b.contains("sh.present_offscreen(")
         assert smoke_b.contains("sh.read_pixels(mut dst)")
         assert pkg.contains("windows: Link {")
-        assert pkg.contains("\"win/d3d12_win.c\"") && pkg.contains("\"win/text_win.c\"")
+        assert pkg.contains("\"win/d3d11_win.c\"") && pkg.contains("\"win/text_win.c\"")
         assert pkg.contains("\"win/shell_win.c\"") && pkg.contains("\"win/uia_win.c\"")
         assert !sh.contains("ui_host_table_release(&g_shells")
         for src in [sh, uia] {
@@ -365,9 +390,9 @@ test "the native Windows Win32/DirectComposition/IMM32/UIA shell passes live off
             "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS",
             win_host_target_flag(),
             "-Ipkg/ui", "-Ipkg/ui/mac", "-Ipkg/ui/win",
-            "pkg/ui/win/d3d12_win.c", "pkg/ui/win/text_win.c", "pkg/ui/win/shell_win.c",
+            "pkg/ui/win/d3d11_win.c", "pkg/ui/win/text_win.c", "pkg/ui/win/shell_win.c",
             "pkg/ui/win/uia_win.c", "pkg/ui/win/smoke_shell_win.c",
-            "-ld3d12", "-ldxgi", "-ldwrite", "-ldcomp", "-ldwmapi", "-limm32",
+            "-ld3d11", "-ldxgi", "-ldwrite", "-ldcomp", "-ldwmapi", "-limm32",
             "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32",
             "-o", exe.clone(),
         ]
@@ -375,12 +400,12 @@ test "the native Windows Win32/DirectComposition/IMM32/UIA shell passes live off
         assert built.status is std.sys.Exit.Code { code: 0 }
         let out = run_cmd([exe])?
         assert out.status is std.sys.Exit.Code { code: 0 }
-        assert out.stdout.contains("smoke_shell_win[offscreen]:") && out.stdout.contains("d3d12_errs=0 -> ok")
+        assert out.stdout.contains("smoke_shell_win[offscreen]:") && out.stdout.contains("d3d11_errs=0 -> ok")
         assert out.stdout.contains("scale75=1")
         assert out.stdout.contains("smoke_shell_win[keys]: vk_map=1 surrogates=1 altgr=1 repeat=1 -> ok")
         assert out.stdout.contains("smoke_shell_win[uia]: upd=1 qi=1 prop=1 nav=1 hit=1 focus=1 invoke=1 dis_hr=1 det_hr=1 n512=1(")
         assert out.stdout.contains("smoke_shell_win[clipboard]: set=1 len=29 match=1 -> ok")
-        assert out.stdout.contains("smoke_shell_win[win32_dcomp]:") && out.stdout.contains("pre_dims=1") && out.stdout.contains("utf8_png=1") && out.stdout.contains("menu=1 clickthrough=1") && out.stdout.contains("off_close=1 off_adopt=1 headless_xfer=1") && out.stdout.contains("handles_delta=0 d3d12_errs=0 -> ok")
+        assert out.stdout.contains("smoke_shell_win[win32_dcomp]:") && out.stdout.contains("pre_dims=1") && out.stdout.contains("utf8_png=1") && out.stdout.contains("menu=1 clickthrough=1") && out.stdout.contains("off_close=1 off_adopt=1 headless_xfer=1") && out.stdout.contains("handles_delta=0 d3d11_errs=0 -> ok")
         assert out.stdout.contains("smoke_shell_win: overall -> ok")
     }
 }
@@ -469,7 +494,7 @@ test "Windows font metrics contract and CS_DBLCLKS omission for multi-click EV_D
 test "Windows render helpers match FACE_ID_CAP, chunk >128 script runs, reverse-map clusters, share ui_win_srgb_to_lin, and drop redundant upload waits" {
     provide { std.sys.FsSys, std.sys.SystemFs } {
         let hdr: str = std.sys.Fs.read_text("pkg/ui/win/ui_win.h")?
-        let gpu: str = std.sys.Fs.read_text("pkg/ui/win/d3d12_win.c")?
+        let gpu: str = std.sys.Fs.read_text("pkg/ui/win/d3d11_win.c")?
         let txt: str = std.sys.Fs.read_text("pkg/ui/win/text_win.c")?
         let smoke: str = std.sys.Fs.read_text("pkg/ui/win/smoke_win.c")?
 
@@ -701,9 +726,9 @@ int main(void) {
             "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS",
             win_host_target_flag(),
             "-Ipkg/ui", "-Ipkg/ui/mac", "-Ipkg/ui/win",
-            "pkg/ui/win/d3d12_win.c", "pkg/ui/win/text_win.c", "pkg/ui/win/shell_win.c",
+            "pkg/ui/win/d3d11_win.c", "pkg/ui/win/text_win.c", "pkg/ui/win/shell_win.c",
             "pkg/ui/win/uia_win.c", cpath,
-            "-ld3d12", "-ldxgi", "-ldwrite", "-ldcomp", "-ldwmapi", "-limm32",
+            "-ld3d11", "-ldxgi", "-ldwrite", "-ldcomp", "-ldwmapi", "-limm32",
             "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32",
             "-o", exe.clone(),
         ]
@@ -1460,9 +1485,9 @@ int main(void) {
             "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS",
             win_host_target_flag(),
             "-I.", "-Ipkg/ui", "-Ipkg/ui/mac", "-Ipkg/ui/win",
-            "pkg/ui/win/d3d12_win.c", "pkg/ui/win/text_win.c", "pkg/ui/win/shell_win.c",
+            "pkg/ui/win/d3d11_win.c", "pkg/ui/win/text_win.c", "pkg/ui/win/shell_win.c",
             "pkg/ui/win/uia_win.c", cpath,
-            "-ld3d12", "-ldxgi", "-ldwrite", "-ldcomp", "-ldwmapi", "-limm32",
+            "-ld3d11", "-ldxgi", "-ldwrite", "-ldcomp", "-ldwmapi", "-limm32",
             "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32",
             "-o", exe.clone(),
         ]
@@ -1593,9 +1618,9 @@ int main(void) {
             "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS",
             win_host_target_flag(),
             "-I.", "-Ipkg/ui", "-Ipkg/ui/mac", "-Ipkg/ui/win",
-            "pkg/ui/win/d3d12_win.c", "pkg/ui/win/text_win.c", "pkg/ui/win/shell_win.c",
+            "pkg/ui/win/d3d11_win.c", "pkg/ui/win/text_win.c", "pkg/ui/win/shell_win.c",
             "pkg/ui/win/uia_win.c", cpath,
-            "-ld3d12", "-ldxgi", "-ldwrite", "-ldcomp", "-ldwmapi", "-limm32",
+            "-ld3d11", "-ldxgi", "-ldwrite", "-ldcomp", "-ldwmapi", "-limm32",
             "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32",
             "-o", exe.clone(),
         ]

@@ -1182,7 +1182,7 @@ test "blood_ui_present_frame carries FrameBuffers.clips on every host, and ui_cl
         let met_m: str = std.sys.Fs.read_text("pkg/ui/mac/metal_mac.m")?
         let lin_c: str = std.sys.Fs.read_text("pkg/ui/linux/shell_linux.c")?
         let wgpu_c: str = std.sys.Fs.read_text("pkg/ui/linux/wgpu_linux.c")?
-        let win_c: str = std.sys.Fs.read_text("pkg/ui/win/d3d12_win.c")?
+        let win_c: str = std.sys.Fs.read_text("pkg/ui/win/d3d11_win.c")?
         let msl: str = std.sys.Fs.read_text("pkg/ui/mac/shaders.metal.inc")?
         assert msl.contains("16384u") && !msl.contains("1024u")
         // Every GPU host raises the clip table to the same cap and fails closed on any instance
@@ -2068,14 +2068,14 @@ test "ShellCore.close_host and Window.close enforce close-guard contract, idempo
         let detach_end = std.text.find_from(shell_b, "\n}\n", detach_ix) ?? 0
         assert detach_ix > 0 && detach_end > detach_ix
 
-        // Headless windows skip initial live_box allocation in new_window_shell, allocate it only
-        // transiently in Window.poll_window, and drop it before returning; LiveRelayoutPool.close
+        // No window allocates its live_box in new_window_shell: Window.poll_window does on first use,
+        // and headless windows drop it before returning; LiveRelayoutPool.close
         // also refuses to trap when the hot box is owned by another thread.
         let nws_ix = shell_b.find("priv fn new_window_shell(") ?? 0
         let nws_end = std.text.find_from(shell_b, "\n}\n", nws_ix) ?? 0
         assert nws_ix > 0 && nws_end > nws_ix
         let nws: str = shell_b[nws_ix..nws_end].clone()
-        assert nws.contains("handle == 0u64 || mode is ui.SurfaceMode.Headless")
+        assert nws.contains("live_box: 0u64")
         let pw_ix = shell_b.find("pub fn Window.poll_window<Msg>") ?? 0
         let pw_end = std.text.find_from(shell_b, "pub struct LiveRelayoutPool", pw_ix) ?? 0
         assert pw_ix > 0 && pw_end > pw_ix
@@ -2169,7 +2169,7 @@ test "ui_clips.h partitions and stable-sorts base and overlay quads and images b
         // Every native host may prepend a synthetic sidebar quad at index 0; partitioning must offset by qn.
         let mac_src: str = std.sys.Fs.read_text("pkg/ui/mac/metal_mac.m")?
         let wgpu_src: str = std.sys.Fs.read_text("pkg/ui/linux/wgpu_linux.c")?
-        let d3d_src: str = std.sys.Fs.read_text("pkg/ui/win/d3d12_win.c")?
+        let d3d_src: str = std.sys.Fs.read_text("pkg/ui/win/d3d11_win.c")?
         assert mac_src.contains("ui_partition_quads_banded(quads, quad_count, fb_cn, qdst ? qdst + qn : NULL, q_cap,")
         assert wgpu_src.contains("ui_partition_quads_banded(quads, quad_count, fb_cn, g->quads + qn, q_cap,")
         assert d3d_src.contains("ui_partition_quads_banded(quads, quad_count, fb_cn, g->quads + qn, q_cap,")

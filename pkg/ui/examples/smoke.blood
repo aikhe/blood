@@ -5,7 +5,7 @@
 /// verification. `pkg/ui/package.blood` names each OS host (`mac/*.m`, `linux/*.c`, `win/*.c`) and
 /// the system libraries it links, with zero ambient package caps (`caps: []`).
 /// - `ui-smoke --headless-render out.png --frames 20` runs offscreen through the native GPU (Metal /
-///   D3D12 / wgpu) and writes the final frame to `out.png`.
+///   D3D11 / wgpu) and writes the final frame to `out.png`.
 /// - `ui-smoke --frames 20` drives a live native window for 20 presented frames and quits cleanly.
 namespace ui.smoke
 

@@ -2,7 +2,7 @@
 // Implements all 59 blood_ui_* host functions from pkg/ui/ui_host_abi.h backed by:
 // - pkg/ui/ui_host_table.h (Win32 SRWLOCK + CONDITION_VARIABLE 16-slot ABA-safe handle table)
 // - pkg/ui/ui_ime.h (RFC-3629 UTF-8 clamping + UiImeCommitQueue FIFO)
-// - pkg/ui/win/d3d12_win.c (owned D3D12 renderer + offline signed DXIL)
+// - pkg/ui/win/d3d11_win.c (owned D3D11 renderer + offline shader bytecode)
 // - pkg/ui/win/text_win.c (DirectWrite R8 2048x2048 subpixel glyph atlas)
 // - pkg/ui/win/uia_win.c (C23 UI Automation COM provider)
 // - DirectComposition (tear-free SwapChainForComposition + DWM Mica/Acrylic & immersive dark mode)
@@ -234,7 +234,7 @@ static bool win_wndclass_acquire(void) {
     wc.lpfnWndProc = blood_win_wndproc;
     wc.hInstance = hinst;
     wc.hCursor = NULL; // Managed per-window in WM_SETCURSOR
-    wc.hbrBackground = NULL; // Avoid white GDI flash before first D3D12 frame
+    wc.hbrBackground = NULL; // Avoid white GDI flash before first frame
     wc.lpszClassName = g_wndclass_name;
     bool ok = false;
     if (RegisterClassExW(&wc) != 0) {
@@ -366,7 +366,7 @@ typedef struct WinShell {
     int32_t           pending_char_sc;
     char              title[256];
 
-    // DirectComposition & D3D12
+    // DirectComposition & D3D11
     BloodDCompDevice *dcomp_dev;
     BloodDCompTarget *dcomp_target;
     BloodDCompVisual *dcomp_visual;
@@ -2046,7 +2046,7 @@ static void destroy_shell(WinShell *s, bool save_png) {
     if (save_png && s->headless && s->gpu && !s->headless_daemon && s->png_path) {
         bool ok = ui_gpu_save_png(s->gpu, s->png_path);
         printf("saved PNG: %s (%s)\n", s->png_path, ok ? "ok" : "FAILED");
-        printf("ui headless run (Blood + owned D3D12 + DirectWrite R8 atlas):\n");
+        printf("ui headless run (Blood + owned D3D11 + DirectWrite R8 atlas):\n");
         printf("  last frame: %u quads, %u text runs, %u strokes, %u images, viewport %ux%u@%.0fx\n",
                s->last_quads, s->last_runs, s->last_strokes, s->last_images, s->w_pt, s->h_pt, (double)s->scale);
         printf("  frames: %u paint, %u relayout, %u rebuild\n", s->paint_n, s->relayout_n, s->rebuild_n);
@@ -2716,6 +2716,21 @@ uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_
 }
 
 // 10. blood_ui_poll
+// Waits below this use a high-resolution timer. The plain timeout rounds up to the 15.6 ms clock tick.
+#define SHORT_WAIT_MS 32u
+
+// Starts this thread's timer, or returns NULL where Windows has no high-resolution timers.
+static HANDLE start_short_timer(DWORD ms) {
+    static _Thread_local HANDLE timer = NULL;
+    static _Thread_local bool tried = false;
+    if (!tried) {
+        tried = true;
+        timer = CreateWaitableTimerExW(NULL, NULL, 0x2u /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+    }
+    LARGE_INTEGER due = { .QuadPart = -(LONGLONG)ms * 10000 };
+    return timer && SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE) ? timer : NULL;
+}
+
 static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap) {
     BORROW_SHELL(s, host);
     if (!s || !ev_buf || ev_cap == 0uLL) return 0uLL;
@@ -2769,7 +2784,7 @@ static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf
             }
         }
         if (timeout > 0u) {
-            HANDLE handles[2] = { NULL, NULL };
+            HANDLE handles[3] = { NULL, NULL, NULL };
             DWORD n_handles = 0u;
             DWORD frame_idx = 0u;
             if (s->wake_event) handles[n_handles++] = s->wake_event;
@@ -2777,6 +2792,8 @@ static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf
                 frame_idx = n_handles;
                 handles[n_handles++] = frame_ev;
             }
+            HANDLE timer = timeout < SHORT_WAIT_MS ? start_short_timer(timeout) : NULL;
+            if (timer) handles[n_handles++] = timer;
             DWORD wr = MsgWaitForMultipleObjectsEx(
                 n_handles, n_handles > 0u ? handles : NULL, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE
             );
@@ -3636,7 +3653,7 @@ uint64_t blood_ui_unregister_hotkey(uint64_t host, uint64_t id) {
     return unregister_hotkey_locked_slot(s, (uint32_t)id);
 }
 
-// 25. blood_ui_set_glass (UI_CAP_GLASS unset until D3D12 implements per-quad QUAD_FROST)
+// 25. blood_ui_set_glass (UI_CAP_GLASS unset until D3D11 implements per-quad QUAD_FROST)
 uint64_t blood_ui_set_glass(uint64_t host, const GlassKnobs *knobs, uint64_t count) {
     (void)host; (void)knobs; (void)count;
     return 0uLL;
