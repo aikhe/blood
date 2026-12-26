@@ -2213,7 +2213,8 @@ priv fn emit_prompt_gutter_marks<Msg>(
     padding_y: f32,
     cell_height: f32,
 ) {
-    if !(state.snap.screen is .Primary)
+    if !state.prompt_marks_enabled
+        || !(state.snap.screen is .Primary)
         || state.snap_prompts.is_empty()
         || rows == 0
         || !std.f32.is_finite(padding_x)
@@ -2420,7 +2421,9 @@ priv fn emit_scrollbar<Msg>(mut v: ui.View<Msg>, state: PaneState, padding_y: f3
             pin_x: .End,
             pin_y: .Start,
         })
-        emit_prompt_scrollbar_ticks(mut v, state.snap_prompts.view_of(), state.snap_theme, geometry, width, fade_alpha)
+        if state.prompt_marks_enabled {
+            emit_prompt_scrollbar_ticks(mut v, state.snap_prompts.view_of(), state.snap_theme, geometry, width, fade_alpha)
+        }
         if state.overlay is .Find(find_bar) && !find_bar.matches.is_empty() {
             emit_find_match_ticks(mut v, find_bar, state.snap_theme, geometry, width)
         }
