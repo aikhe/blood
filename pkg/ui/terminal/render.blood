@@ -112,9 +112,15 @@ priv fn rn_resolve_color(palette: vt.Palette, color: vt.Color, fallback: Srgb) -
     }
 }
 
+priv fn rn_palette_has_override(palette: vt.Palette, idx: u8) -> bool {
+    let i: u64 = idx.to_u64()
+    i < palette.overrides.len() && (palette.overrides[i] is .Some(_))
+}
+
 priv fn rn_resolve_run_colors(
     palette: vt.Palette,
     min_contrast: f32,
+    skip_color0_bg: bool,
     style: vt.Style,
     base_fg: Srgb,
     base_bg: Srgb,
@@ -123,7 +129,14 @@ priv fn rn_resolve_run_colors(
     let bg0: Srgb = rn_resolve_color(palette, style.bg(), base_bg)
     let is_rev: bool = style.has_attr(vt.ATTR_REVERSE)
     let fg1: Srgb = if is_rev { bg0 } else { fg0 }
-    let bg1: Srgb = if is_rev { fg0 } else { bg0 }
+    let eff_bg_color: vt.Color = if is_rev { style.fg() } else { style.bg() }
+    let bg1: Srgb = if skip_color0_bg && (eff_bg_color is vt.Color.Indexed(0u8)) {
+        base_bg
+    } else if is_rev {
+        fg0
+    } else {
+        bg0
+    }
     let fg2: Srgb = if style.has_attr(vt.ATTR_DIM) { srgb_dim_toward(fg1, bg1) } else { fg1 }
     let fg3: Srgb = if min_contrast > 1.0 {
         ensure_min_contrast(fg2, bg1, min_contrast)
@@ -1621,8 +1634,12 @@ priv fn rn_emit_row<Msg>(
         }) { mut v =>
 
             // 1. Background RLE spans.
+            let skip_c0_bg: bool = state.color0_bg_default && !rn_palette_has_override(state.snap_palette, 0u8)
             for span in row.bg_spans {
                 if span.end_col > span.start_col && span.start_col < vis_cols {
+                    if skip_c0_bg && (span.color is vt.Color.Indexed(0u8)) {
+                        continue
+                    }
                     let s_end: u64 = if span.end_col > vis_cols { vis_cols } else { span.end_col }
                     let bg: Srgb = rn_resolve_color(state.snap_palette, span.color, base_bg)
                     rn_paint_col_span(mut v, bidi, span.start_col, s_end, 0.0, ch, step_cw, srgb_to_ui(bg, 1.0))
@@ -1692,7 +1709,7 @@ priv fn rn_emit_row<Msg>(
                     continue
                 }
                 let r_end: u64 = if run.end_col > vis_cols { vis_cols } else { run.end_col }
-                let (fg, _) = rn_resolve_run_colors(state.snap_palette, state.min_contrast, run.style, base_fg, base_bg)
+                let (fg, _) = rn_resolve_run_colors(state.snap_palette, state.min_contrast, skip_c0_bg, run.style, base_fg, base_bg)
                 if run.pinned {
                     rn_collect_pinned_cell_art(mut v, run, row_idx, vis_cols, step_cw, ch, fg, method, unmerged_ri, wide_pua, state.media, bidi, mut vec_prims)
                 }
@@ -1725,7 +1742,7 @@ priv fn rn_emit_row<Msg>(
                 if run.end_col <= run.start_col || run.start_col >= vis_cols || run.style.has_attr(vt.ATTR_HIDDEN) {
                     continue
                 }
-                let (fg, _) = rn_resolve_run_colors(state.snap_palette, state.min_contrast, run.style, base_fg, base_bg)
+                let (fg, _) = rn_resolve_run_colors(state.snap_palette, state.min_contrast, skip_c0_bg, run.style, base_fg, base_bg)
                 let font: ui.Font = rn_font_for_style(state, run.style, row_font_pt)
                 if run.pinned {
                     rn_emit_pinned_run(
@@ -1948,7 +1965,8 @@ fn rn_collect_want_glyphs(state: PaneState, mut out: Vec<WantGlyphTex>) {
                 continue
             }
             let r_end: u64 = if run.end_col > vis_cols { vis_cols } else { run.end_col }
-            let (fg, _) = rn_resolve_run_colors(state.snap_palette, state.min_contrast, run.style, base_fg, base_bg)
+            let skip_c0_bg: bool = state.color0_bg_default && !rn_palette_has_override(state.snap_palette, 0u8)
+            let (fg, _) = rn_resolve_run_colors(state.snap_palette, state.min_contrast, skip_c0_bg, run.style, base_fg, base_bg)
             let n: u64 = run.text.len()
             let at: u64 = 0u64
             let cur_col: u64 = run.start_col

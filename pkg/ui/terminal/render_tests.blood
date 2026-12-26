@@ -1925,3 +1925,48 @@ test "SafePaste keeps its card and title on screen in panes too small for the wh
         assert layout.title.bottom() <= layout.card.bottom()
     }
 }
+
+test "color0_bg_default skips painting color 0 backgrounds while keeping color 0 text and explicit overrides" {
+    let s_skip: PaneState = PaneState.new(4u64, 24u64, .Dark)
+    s_skip.color0_bg_default = true
+    s_skip.bg_alpha = 0.7
+    rnt_feed(mut s_skip, "\x1b[40mhello\x1b[0m \x1b[30mblack\x1b[0m")
+    let w1: ui.Scene<u8> = ui.Scene.open<u8>(128u64, 300.0, 120.0)
+    w1.prefer(.Instant)
+    let sh1: ui.Window = ui.Window.headless(.Dark)
+    let _ = w1.step_with(RntApp { pane: move s_skip }, mut sh1, ui.OutlineText { advance: 8.4 }, rnt_app_draw)
+    let skip_quads: u64 = sh1.core.fb.quads.len()
+    // Root bg quad + cursor quad only; no extra quad for SGR 40, and black text keeps palette[0].
+    let c0: Srgb = Theme.dark().ansi[0u64]
+    let expected_c0: [u8; 4] = [c0.r, c0.g, c0.b, 255u8]
+    let bytes = w1.slab.v.decl.bytes.view_of()
+    let saw_black_fg: bool = false
+    for r in sh1.core.fb.runs {
+        if rnt_bytes_eq(bytes, r.byte_off.to_u64(), r.byte_len.to_u64(), "black") && r.rgba == expected_c0 {
+            saw_black_fg = true
+        }
+    }
+    assert saw_black_fg
+    w1.close()
+
+    let s_paint: PaneState = PaneState.new(4u64, 24u64, .Dark)
+    s_paint.color0_bg_default = false
+    s_paint.bg_alpha = 0.7
+    rnt_feed(mut s_paint, "\x1b[40mhello\x1b[0m \x1b[30mblack\x1b[0m")
+    let w2: ui.Scene<u8> = ui.Scene.open<u8>(128u64, 300.0, 120.0)
+    w2.prefer(.Instant)
+    let sh2: ui.Window = ui.Window.headless(.Dark)
+    let _ = w2.step_with(RntApp { pane: move s_paint }, mut sh2, ui.OutlineText { advance: 8.4 }, rnt_app_draw)
+    assert sh2.core.fb.quads.len() == skip_quads + 1u64
+    w2.close()
+
+    let s_osc: PaneState = PaneState.new(4u64, 24u64, .Dark)
+    s_osc.color0_bg_default = true
+    rnt_feed(mut s_osc, "\x1b]4;0;rgb:22/33/44\x07\x1b[40mhello\x1b[0m")
+    let w3: ui.Scene<u8> = ui.Scene.open<u8>(128u64, 300.0, 120.0)
+    w3.prefer(.Instant)
+    let sh3: ui.Window = ui.Window.headless(.Dark)
+    let _ = w3.step_with(RntApp { pane: move s_osc }, mut sh3, ui.OutlineText { advance: 8.4 }, rnt_app_draw)
+    assert sh3.core.fb.quads.len() == skip_quads + 1u64
+    w3.close()
+}

@@ -210,6 +210,9 @@ pub struct PaneState {
     pub copy_on_select: bool = false,
     /// Shows prompt status marks beside the text and on the scrollbar.
     pub prompt_marks_enabled: bool = true,
+    /// Treats ANSI color 0 as the default terminal background (also when transparent),
+    /// while leaving color 0 as a foreground text color unchanged.
+    pub color0_bg_default: bool = false,
     /// When `true`, rows with RTL or Arabic-Indic scalars reorder visually via `vt.bidi_reorder_line`
     /// with `L4` bracket mirroring during rendering and pointer-column mapping (disabled by default
     /// so multi-pane TUIs and apps performing their own visual reordering remain untouched until
