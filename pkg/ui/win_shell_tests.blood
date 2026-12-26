@@ -174,7 +174,7 @@ test "Windows D3D11 swapchain paces VSync with a frame-latency waitable handle a
             "CloseHandle(g->frame_waitable);",
             "release_swapchain(g);",
             "if (!use_offscreen) {\n        wait_frame_latency(g, FRAME_LATENCY_WAIT_MS);\n    }",
-            "if (SUCCEEDED(phr)) {\n            g->frame_latency_ready = false;\n",
+            "if (phr == S_OK) {\n        g->frame_latency_ready = false;\n",
         ] {
             assert gpu.contains(row)
         }
@@ -277,6 +277,8 @@ test "the headless Windows D3D11 + DirectWrite renderer passes odd-width 257x193
         assert out.stdout.contains("shift=ok(")
         assert out.stdout.contains("rec=1 d3d11_errs=0 -> ok")
         assert out.stdout.contains("smoke_win[tdr_backoff]: bo1=50000 bo2=100000 bo_rec=0")
+        assert out.stdout.contains("smoke_win[missed_frames]: shown=1 recovered=1 d3d11_errs=0 -> ok")
+        assert out.stdout.contains("smoke_win[font_features]: set=1 changed=1 restored=1 -> ok")
         assert out.stdout.contains("smoke_win[2win_rec,WARP]: a=1 b=1 cd=1 d3d11_errs=0 handles_delta=0 -> ok")
         assert out.stdout.contains("smoke_win[unicode_png,WARP]: save=1 sig=1 bad_utf8=1 d3d11_errs=0 -> ok")
         assert out.stdout.contains("smoke_win[2win_rec,HW]: a=1 b=1 cd=1 d3d11_errs=0 handles_delta=0 -> ok")

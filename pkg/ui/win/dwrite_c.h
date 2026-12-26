@@ -47,6 +47,24 @@ typedef enum DWRITE_FONT_STYLE {
 // Matches Windows SDK <dwrite.h> DWRITE_INFORMATIONAL_STRING_ID.
 #define DWRITE_INFORMATIONAL_STRING_POSTSCRIPT_NAME 17u
 
+#define DWRITE_MAKE_OPENTYPE_TAG(a, b, c, d) ( \
+    ((UINT32)(UINT8)(d) << 24) | \
+    ((UINT32)(UINT8)(c) << 16) | \
+    ((UINT32)(UINT8)(b) << 8)  | \
+    ((UINT32)(UINT8)(a)))
+
+typedef struct DWRITE_FONT_FEATURE {
+    UINT32 nameTag;
+    UINT32 parameter;
+} DWRITE_FONT_FEATURE;
+_Static_assert(sizeof(DWRITE_FONT_FEATURE) == 8, "DWRITE_FONT_FEATURE size");
+
+typedef struct DWRITE_TYPOGRAPHIC_FEATURES {
+    DWRITE_FONT_FEATURE *features;
+    UINT32               featureCount;
+} DWRITE_TYPOGRAPHIC_FEATURES;
+_Static_assert(sizeof(DWRITE_TYPOGRAPHIC_FEATURES) == 16, "DWRITE_TYPOGRAPHIC_FEATURES size");
+
 typedef enum DWRITE_MEASURING_MODE {
     DWRITE_MEASURING_MODE_NATURAL = 0,
     DWRITE_MEASURING_MODE_GDI_CLASSIC = 1,

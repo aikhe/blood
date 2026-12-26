@@ -71,6 +71,9 @@ typedef struct UiPipe {
 typedef struct UiWinShared {
     IDXGIFactory6           *factory;
     ID3D11Device            *device;
+    ID3D11Device4           *dev4; // NULL without ID3D11Device4 support
+    HANDLE                   removed_event;
+    DWORD                    removed_cookie;
     ID3D11DeviceContext1    *ctx;
     ID3D11DeviceContext4    *ctx4; // NULL without ID3D11Fence support
     SRWLOCK                  ctx_lock; // Windows on other threads share the immediate context
@@ -86,6 +89,8 @@ typedef struct UiWinShared {
     ID3D11DepthStencilState *depth_off;
     ID3D11SamplerState      *samplers[2]; // s0 nearest for atlas texels, s1 bilinear for images
     bool                     is_warp;
+    bool                     can_clear_view;
+    bool                     factory_can_check_current;
     uint32_t                 ref_count;  // Live UiGpu owners; guarded by g_dev_lock
     uint64_t                 generation; // Monotonic generation ID (> 0)
 } UiWinShared;
@@ -112,6 +117,14 @@ static void shared_destroy(UiWinShared *s) {
     pipe_release(&s->tri_ps);
     pipe_release(&s->vibrancy_ps);
     pipe_release(&s->quad_ps);
+    if (s->dev4 && s->removed_event) {
+        ID3D11Device4_UnregisterDeviceRemoved(s->dev4, s->removed_cookie);
+    }
+    if (s->removed_event) {
+        CloseHandle(s->removed_event);
+        s->removed_event = NULL;
+    }
+    COM_RELEASE(s->dev4);
     COM_RELEASE(s->ctx4);
     COM_RELEASE(s->ctx);
     COM_RELEASE(s->device);
@@ -205,9 +218,34 @@ static bool create_device(UiWinShared *s, IDXGIAdapter1 *adapter) {
     if (SUCCEEDED(hr)) (void)ID3D11DeviceContext_QueryInterface(ctx, &IID_ID3D11DeviceContext4, (void **)&s->ctx4);
     COM_RELEASE(ctx);
     if (FAILED(hr)) {
+        COM_RELEASE(s->ctx4);
         COM_RELEASE(s->ctx);
         COM_RELEASE(s->device);
         return false;
+    }
+    // Enable D3D11 multithread protection so Present1/ResizeBuffers on one thread can safely
+    // share the immediate context with rendering on another thread without holding ctx_lock across VSync.
+    ID3D11Multithread *mt = NULL;
+    if (SUCCEEDED(ID3D11DeviceContext1_QueryInterface(s->ctx, &IID_ID3D11Multithread, (void **)&mt)) && mt) {
+        (void)ID3D11Multithread_SetMultithreadProtected(mt, TRUE);
+        COM_RELEASE(mt);
+    }
+    D3D11_FEATURE_DATA_D3D11_OPTIONS opts;
+    memset(&opts, 0, sizeof(opts));
+    if (SUCCEEDED(ID3D11Device_CheckFeatureSupport(s->device, D3D11_FEATURE_D3D11_OPTIONS, &opts, sizeof(opts)))) {
+        s->can_clear_view = opts.ClearView != FALSE;
+    }
+    if (SUCCEEDED(ID3D11Device_QueryInterface(s->device, &IID_ID3D11Device4, (void **)&s->dev4)) && s->dev4) {
+        s->removed_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (s->removed_event) {
+            if (FAILED(ID3D11Device4_RegisterDeviceRemovedEvent(s->dev4, s->removed_event, &s->removed_cookie))) {
+                CloseHandle(s->removed_event);
+                s->removed_event = NULL;
+                COM_RELEASE(s->dev4);
+            }
+        } else {
+            COM_RELEASE(s->dev4);
+        }
     }
     return true;
 }
@@ -225,6 +263,7 @@ static UiWinShared *shared_create_new(bool prefer_warp, uint64_t generation) {
         shared_destroy(s);
         return NULL;
     }
+    s->factory_can_check_current = IDXGIFactory6_IsCurrent(s->factory) != FALSE;
 
     if (!prefer_warp) {
         // Select minimum-power adapter and inspect GetDesc1 BEFORE D3D11CreateDevice so Optimus
@@ -266,18 +305,32 @@ static UiWinShared *shared_create_new(bool prefer_warp, uint64_t generation) {
     return s;
 }
 
+static bool shared_is_usable(const UiWinShared *s, bool prefer_warp) {
+    if (!s || !s->device) return false;
+    if (ID3D11Device_GetDeviceRemovedReason(s->device) != S_OK) return false;
+    if (!prefer_warp && s->factory && s->factory_can_check_current
+        && !IDXGIFactory6_IsCurrent(s->factory)) {
+        return false;
+    }
+    return true;
+}
+
 static UiWinShared *shared_acquire(bool prefer_warp) {
     uint32_t idx = prefer_warp ? 1u : 0u;
     AcquireSRWLockExclusive(&g_dev_lock);
     UiWinShared *s = g_current[idx];
-    if (!s) {
+    if (!shared_is_usable(s, prefer_warp)) {
         uint64_t gen = g_next_gen[idx]++;
-        s = shared_create_new(prefer_warp, gen);
-        if (!s) {
+        UiWinShared *fresh = shared_create_new(prefer_warp, gen);
+        if (fresh) {
+            g_current[idx] = fresh;
+            s = fresh;
+        } else if (!s || !s->device || ID3D11Device_GetDeviceRemovedReason(s->device) != S_OK) {
             ReleaseSRWLockExclusive(&g_dev_lock);
             return NULL;
+        } else {
+            s->ref_count++;
         }
-        g_current[idx] = s;
     } else {
         s->ref_count++;
     }
@@ -291,7 +344,7 @@ static UiWinShared *shared_acquire_next(uint64_t stale_gen, bool prefer_warp) {
     uint32_t idx = prefer_warp ? 1u : 0u;
     AcquireSRWLockExclusive(&g_dev_lock);
     UiWinShared *cur = g_current[idx];
-    if (cur && cur->generation > stale_gen) {
+    if (cur && cur->generation > stale_gen && shared_is_usable(cur, prefer_warp)) {
         cur->ref_count++;
         ReleaseSRWLockExclusive(&g_dev_lock);
         return cur;
@@ -337,8 +390,36 @@ static void shared_release(UiWinShared *s, bool prefer_warp) {
 // -----------------------------------------------------------------------------
 typedef struct TexSlot {
     ID3D11ShaderResourceView *srv;
+    uint8_t                  *pixels; // CPU backup kept so uploaded images survive device loss.
+    uint32_t                  w, h, row_bytes;
+    DXGI_FORMAT               fmt;
     bool                      premul;
 } TexSlot;
+
+typedef struct UiGlyphBand {
+    uint32_t band;
+    uint32_t first;
+    uint32_t count;
+} UiGlyphBand;
+
+// Metadata for the last staged frame so idle device recovery and unocclusion can redraw it.
+typedef struct UiSavedFrame {
+    bool        valid;
+    uint32_t    qn, base_q, ov_q;
+    uint32_t    tn, base_t, ov_t;
+    uint32_t    in_n, base_i, ov_i;
+    uint32_t    sn, base_s, ov_s;
+    uint32_t    gn, base_g, ov_g, base_ig, ov_ig;
+    uint32_t    cn;
+    uint32_t    base_max_band, ov_max_band;
+    uint32_t    base_mask[UI_BAND_MASK_WORDS];
+    uint32_t    ov_mask[UI_BAND_MASK_WORDS];
+    UiGlyphBand base_g_bands[UI_MAX_DRAW_BAND + 1u];
+    UiGlyphBand ov_g_bands[UI_MAX_DRAW_BAND + 1u];
+    UiGlyphBand base_ig_bands[UI_MAX_DRAW_BAND + 1u];
+    UiGlyphBand ov_ig_bands[UI_MAX_DRAW_BAND + 1u];
+    uint32_t    base_g_band_n, ov_g_band_n, base_ig_band_n, ov_ig_band_n;
+} UiSavedFrame;
 
 // A structured buffer rewritten every frame.
 typedef struct UiStream {
@@ -364,6 +445,8 @@ struct UiGpu {
     uint64_t                    recover_backoff_us;
     uint32_t                    healthy_presents;
     bool                        device_lost;
+    bool                        occluded;
+    bool                        missed_frame;
     uint64_t                    swapchain_gen;
 
     ID3D11Buffer               *frame_cb; // b0
@@ -401,6 +484,7 @@ struct UiGpu {
     ImageInst                  *imgs;
     uint32_t                    quad_cap, tri_cap, glyph_cap, clip_cap, img_cap;
     uint32_t                    icon_run_prefix;
+    UiSavedFrame                last_frame;
 };
 
 uint64_t ui_gpu_pending_fence(UiGpu *g, uint64_t token) {
@@ -505,7 +589,7 @@ static ID3D11RenderTargetView *create_rtv(ID3D11Device *dev, ID3D11Texture2D *te
     return SUCCEEDED(ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)tex, &d, &rtv)) ? rtv : NULL;
 }
 
-static void drop_targets(UiGpu *g) {
+static void drop_targets_locked(UiGpu *g) {
     COM_RELEASE(g->sc_rtv);
     COM_RELEASE(g->target_rtv);
     COM_RELEASE(g->target_tex);
@@ -513,10 +597,18 @@ static void drop_targets(UiGpu *g) {
     g->damage.valid = false;
     if (g->shared && g->shared->ctx) {
         // DXGI refuses to resize or replace a swapchain whose buffers are still bound.
-        AcquireSRWLockExclusive(&g->shared->ctx_lock);
         ID3D11DeviceContext1_ClearState(g->shared->ctx);
         ID3D11DeviceContext1_Flush(g->shared->ctx);
+    }
+}
+
+static void drop_targets(UiGpu *g) {
+    if (g->shared && g->shared->ctx) {
+        AcquireSRWLockExclusive(&g->shared->ctx_lock);
+        drop_targets_locked(g);
         ReleaseSRWLockExclusive(&g->shared->ctx_lock);
+    } else {
+        drop_targets_locked(g);
     }
 }
 
@@ -581,14 +673,28 @@ static bool configure_targets(UiGpu *g) {
     bool have_target = g->headless ? (g->target_rtv != NULL) : (g->sc_rtv != NULL);
     if (have_target && g->px_w == pw && g->px_h == ph) return true;
 
-    drop_targets(g);
-    if (!g->shared || !g->shared->device) return false;
+    if (!g->shared || !g->shared->device) {
+        drop_targets(g);
+        return false;
+    }
+
+    if (g->headless) {
+        drop_targets(g);
+        g->px_w = pw;
+        g->px_h = ph;
+        return ensure_offscreen(g);
+    }
+
+    // Hold ctx_lock across ClearState + swapchain creation/ResizeBuffers so another window's
+    // thread cannot touch the shared immediate context while DXGI mutates the swapchain.
+    AcquireSRWLockExclusive(&g->shared->ctx_lock);
+    drop_targets_locked(g);
     g->px_w = pw;
     g->px_h = ph;
 
-    if (g->headless) return ensure_offscreen(g);
-
     // Swapchain path (DirectComposition or HWND).
+    bool sc_ok = true;
+    HRESULT sc_hr = S_OK;
     if (!g->swapchain) {
         DXGI_SWAP_CHAIN_DESC1 scd;
         memset(&scd, 0, sizeof(scd));
@@ -605,50 +711,66 @@ static bool configure_targets(UiGpu *g) {
             : DXGI_ALPHA_MODE_IGNORE;
 
         if (g->surf.kind != UI_WIN_SURFACE_DCOMP && !(g->surf.kind == UI_WIN_SURFACE_HWND && g->surf.hwnd)) {
-            return false;
-        }
-        scd.Flags = (UINT)DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-        bool waitable = true;
-        IDXGISwapChain1 *sc1 = NULL;
-        HRESULT hr = create_swapchain_with_flags(g, &scd, &sc1);
-        if (FAILED(hr) || !sc1) {
-            COM_RELEASE(sc1);
-            scd.Flags = 0u;
-            waitable = false;
-            hr = create_swapchain_with_flags(g, &scd, &sc1);
-        }
-        if (FAILED(hr) || !sc1) { COM_RELEASE(sc1); return false; }
-        hr = IDXGISwapChain1_QueryInterface(sc1, &IID_IDXGISwapChain3, (void **)&g->swapchain);
-        COM_RELEASE(sc1);
-        if (FAILED(hr) || !g->swapchain) return false;
-        // Record the creation flag even if querying the handle fails: DXGI requires ResizeBuffers
-        // to pass the exact same DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT bit.
-        g->swapchain_waitable = waitable;
-        g->frame_latency_ready = false;
-        if (waitable) {
-            HRESULT lhr = IDXGISwapChain3_SetMaximumFrameLatency(g->swapchain, SWAPCHAIN_MAX_LATENCY);
-            if (SUCCEEDED(lhr)) {
-                HANDLE fh = IDXGISwapChain3_GetFrameLatencyWaitableObject(g->swapchain);
-                if (fh != NULL && fh != INVALID_HANDLE_VALUE) {
-                    g->frame_waitable = fh;
+            sc_ok = false;
+        } else {
+            scd.Flags = (UINT)DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+            bool waitable = true;
+            IDXGISwapChain1 *sc1 = NULL;
+            sc_hr = create_swapchain_with_flags(g, &scd, &sc1);
+            if (FAILED(sc_hr) || !sc1) {
+                COM_RELEASE(sc1);
+                scd.Flags = 0u;
+                waitable = false;
+                sc_hr = create_swapchain_with_flags(g, &scd, &sc1);
+            }
+            if (FAILED(sc_hr) || !sc1) {
+                COM_RELEASE(sc1);
+                sc_ok = false;
+            } else {
+                sc_hr = IDXGISwapChain1_QueryInterface(sc1, &IID_IDXGISwapChain3, (void **)&g->swapchain);
+                COM_RELEASE(sc1);
+                if (FAILED(sc_hr) || !g->swapchain) {
+                    sc_ok = false;
+                } else {
+                    // Record the creation flag even if querying the handle fails: DXGI requires ResizeBuffers
+                    // to pass the exact same DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT bit.
+                    g->swapchain_waitable = waitable;
+                    g->frame_latency_ready = false;
+                    if (waitable) {
+                        HRESULT lhr = IDXGISwapChain3_SetMaximumFrameLatency(g->swapchain, SWAPCHAIN_MAX_LATENCY);
+                        if (SUCCEEDED(lhr)) {
+                            HANDLE fh = IDXGISwapChain3_GetFrameLatencyWaitableObject(g->swapchain);
+                            if (fh != NULL && fh != INVALID_HANDLE_VALUE) {
+                                g->frame_waitable = fh;
+                            }
+                        }
+                    }
+                    g->swapchain_gen++;
                 }
             }
         }
-        g->swapchain_gen++;
     } else {
         UINT sc_flags = g->swapchain_waitable ? (UINT)DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0u;
-        HRESULT hr = IDXGISwapChain3_ResizeBuffers(
+        sc_hr = IDXGISwapChain3_ResizeBuffers(
             g->swapchain, SWAPCHAIN_BUFFERS, pw, ph, DXGI_FORMAT_B8G8R8A8_UNORM, sc_flags
         );
-        if (FAILED(hr)) return false;
+        if (FAILED(sc_hr)) sc_ok = false;
     }
 
-    // Buffer 0 is always the one the next frame draws into.
-    ID3D11Texture2D *bb = NULL;
-    if (FAILED(IDXGISwapChain3_GetBuffer(g->swapchain, 0u, &IID_ID3D11Texture2D, (void **)&bb)) || !bb) return false;
-    g->sc_rtv = create_rtv(g->shared->device, bb);
-    COM_RELEASE(bb);
-    return g->sc_rtv != NULL;
+    if (sc_ok) {
+        // Buffer 0 is always the one the next frame draws into.
+        ID3D11Texture2D *bb = NULL;
+        if (SUCCEEDED(IDXGISwapChain3_GetBuffer(g->swapchain, 0u, &IID_ID3D11Texture2D, (void **)&bb)) && bb) {
+            g->sc_rtv = create_rtv(g->shared->device, bb);
+            COM_RELEASE(bb);
+        }
+        sc_ok = g->sc_rtv != NULL;
+    }
+    ReleaseSRWLockExclusive(&g->shared->ctx_lock);
+    if (!sc_ok && (sc_hr == DXGI_ERROR_DEVICE_REMOVED || sc_hr == DXGI_ERROR_DEVICE_RESET)) {
+        g->device_lost = true;
+    }
+    return sc_ok;
 }
 
 static ID3D11ShaderResourceView *upload_rgba(
@@ -662,6 +784,21 @@ static ID3D11ShaderResourceView *upload_rgba(
     (void)ID3D11Device_CreateShaderResourceView(g->shared->device, (ID3D11Resource *)tex, NULL, &srv);
     COM_RELEASE(tex);
     return srv;
+}
+
+static void tex_slot_free(TexSlot *slot) {
+    COM_RELEASE(slot->srv);
+    free(slot->pixels);
+    memset(slot, 0, sizeof(*slot));
+}
+
+static void restore_tex_slots(UiGpu *g, TexSlot *slots, uint32_t n) {
+    for (uint32_t i = 0u; i < n; i++) {
+        if (slots[i].pixels && !slots[i].srv) {
+            slots[i].srv = upload_rgba(g, slots[i].pixels, slots[i].w, slots[i].h, slots[i].row_bytes, slots[i].fmt);
+            g->image_epoch++;
+        }
+    }
 }
 
 static void release_gpu_objects(UiGpu *g) {
@@ -732,7 +869,10 @@ static bool create_gpu_objects(UiGpu *g) {
     }
     g->frame_cb = create_cb(dev, 16u);
     g->draw_cb = create_cb(dev, 16u);
-    return g->frame_cb && g->draw_cb && fit_atlas(g) && configure_targets(g);
+    if (!g->frame_cb || !g->draw_cb || !fit_atlas(g) || !configure_targets(g)) return false;
+    restore_tex_slots(g, g->images, MAX_IMAGES);
+    restore_tex_slots(g, g->externals, UI_MAX_EXTERNAL);
+    return true;
 }
 
 UiGpu *ui_gpu_create(const UiWinSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale) {
@@ -755,6 +895,8 @@ UiGpu *ui_gpu_create(const UiWinSurface *surf, uint32_t width_pt, uint32_t heigh
 void ui_gpu_destroy(UiGpu *g) {
     if (!g) return;
     release_gpu_objects(g);
+    for (uint32_t i = 0u; i < MAX_IMAGES; i++) tex_slot_free(&g->images[i]);
+    for (uint32_t i = 0u; i < UI_MAX_EXTERNAL; i++) tex_slot_free(&g->externals[i]);
     if (g->shared) {
         shared_release(g->shared, g->surf.prefer_warp);
         g->shared = NULL;
@@ -789,8 +931,18 @@ bool ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale)
 #define RECOVER_HEALTHY_PRESENTS 4u
 
 #ifdef UI_WIN_TEST
-static bool g_test_force_recover_fail = false;
+static bool    g_test_force_recover_fail = false;
+static HRESULT g_test_present_hr = S_OK;
 void ui_gpu_test_force_recover_fail(bool enable) { g_test_force_recover_fail = enable; }
+void ui_gpu_test_inject_present_hr(HRESULT hr) { g_test_present_hr = hr; }
+void ui_gpu_test_signal_device_removed(UiGpu *g) {
+    if (!g) return;
+    g->device_lost = true;
+    if (g->shared && g->shared->removed_event) (void)SetEvent(g->shared->removed_event);
+}
+void ui_gpu_test_set_can_clear_view(UiGpu *g, bool enable) {
+    if (g && g->shared) g->shared->can_clear_view = enable;
+}
 #endif
 
 static void note_recover_failed(UiGpu *g) {
@@ -845,31 +997,46 @@ bool ui_gpu_recover_device_removed(UiGpu *g) {
     // Keep recover_backoff_us armed until RECOVER_HEALTHY_PRESENTS consecutive frames present
     // and signal cleanly so persistent immediate device removal backs off instead of spinning.
     g->device_lost = false;
+    g->occluded = false;
     g->next_recover_us = 0uLL;
     g->healthy_presents = 0u;
     ui_text_mark_all_dirty(g->text);
     return true;
 }
 
+static bool device_needs_recover(const UiGpu *g) {
+    if (!g) return false;
+    if (g->device_lost || !shared_is_usable(g->shared, g->surf.prefer_warp)) return true;
+    if (shared_has_newer_gen(g->dev_gen, g->surf.prefer_warp)) return true;
+    return false;
+}
+
 static bool check_device_ok(UiGpu *g) {
     if (!g) return false;
-    bool need_recover = g->device_lost;
-    if (!g->shared || !g->shared->device) {
-        need_recover = true;
-    } else {
-        HRESULT reason = ID3D11Device_GetDeviceRemovedReason(g->shared->device);
-        if (reason != S_OK || shared_has_newer_gen(g->dev_gen, g->surf.prefer_warp)) {
-            need_recover = true;
-        }
-    }
-    if (!need_recover) {
-        return true;
-    }
+    if (!device_needs_recover(g)) return true;
     uint64_t now = now_us();
     if (g->next_recover_us != 0uLL && now < g->next_recover_us) {
         return false;
     }
     return ui_gpu_recover_device_removed(g);
+}
+
+void *ui_gpu_device_removed_handle(const UiGpu *g) {
+    if (!g || g->headless || g->device_lost || g->next_recover_us != 0uLL || !g->shared) return NULL;
+    return (void *)g->shared->removed_event;
+}
+
+bool ui_gpu_needs_recovery(UiGpu *g, uint32_t *wait_ms_out) {
+    if (wait_ms_out) *wait_ms_out = 0u;
+    if (!device_needs_recover(g)) return false;
+    uint64_t now = now_us();
+    if (g->next_recover_us != 0uLL && now < g->next_recover_us) {
+        if (wait_ms_out) {
+            uint64_t ms = (g->next_recover_us - now + 999uLL) / 1000uLL;
+            *wait_ms_out = ms > 2000uLL ? 2000u : (uint32_t)ms;
+        }
+    }
+    return true;
 }
 
 // -----------------------------------------------------------------------------
@@ -964,12 +1131,6 @@ static bool strokes_direct_banded(
     *out_ov_max_band = ov_max;
     return true;
 }
-
-typedef struct UiGlyphBand {
-    uint32_t band;
-    uint32_t first;
-    uint32_t count;
-} UiGlyphBand;
 
 static uint32_t shape_layer_glyphs(
     UiText *text,
@@ -1101,6 +1262,193 @@ static bool copy_last_frame(UiGpu *g, D3D11_RECT dirty, D3D11_RECT drawn) {
     return copied;
 }
 
+// Uploads the staged `g->last_frame` buffers, renders both layers, and presents (without holding
+// ctx_lock across VSync). Returns false if uploading/target setup failed before present.
+static bool submit_frame(
+    UiGpu *g, bool use_offscreen, bool tracked,
+    D3D11_RECT dirty, D3D11_RECT scissor, uint64_t flags, HRESULT *out_phr
+) {
+    *out_phr = S_OK;
+    if (!fit_atlas(g)) return false;
+    ID3D11RenderTargetView *rtv = NULL;
+    if (use_offscreen) {
+        if (!ensure_offscreen(g)) return false;
+        rtv = g->target_rtv;
+    } else {
+        if (!g->swapchain || !g->sc_rtv) return false;
+        rtv = g->sc_rtv;
+    }
+
+    const UiSavedFrame *sf = &g->last_frame;
+    ID3D11DeviceContext1 *ctx = g->shared->ctx;
+    AcquireSRWLockExclusive(&g->shared->ctx_lock);
+    FrameUniforms u = {
+        .viewport_pt = { (float)g->width_pt, (float)g->height_pt },
+        .scale = g->scale,
+        .frame_ix = g->frame_ix++,
+    };
+    write_cb(ctx, g->frame_cb, &u, sizeof(u));
+    bool wrote = stream_write(g, STREAM_QUADS, g->quads, sf->qn, sizeof(QuadInst))
+        && stream_write(g, STREAM_TRIS, g->tris, sf->tn, sizeof(TriInst))
+        && stream_write(g, STREAM_GLYPHS, g->glyphs, sf->gn, sizeof(GlyphInst))
+        && stream_write(g, STREAM_CLIPS, g->clips, sf->cn, sizeof(ClipRect))
+        && stream_write(g, STREAM_STROKES, g->strokes, sf->sn, sizeof(StrokeInst))
+        && stream_write(g, STREAM_IMAGES, g->imgs, sf->in_n, sizeof(ImageInst));
+    if (!wrote) {
+        ReleaseSRWLockExclusive(&g->shared->ctx_lock);
+        return false;
+    }
+    uint32_t dy0 = 0u, dy1 = 0u;
+    if (ui_text_take_dirty(g->text, &dy0, &dy1) && dy1 > dy0) {
+        upload_atlas_rows(g, dy0, dy1);
+    }
+
+    // Clear target: opaque dark backing in headless/HWND mode, transparent alpha=0 for DComp.
+    float clear_rgba[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    if (g->surf.kind != UI_WIN_SURFACE_DCOMP || use_offscreen) {
+        clear_rgba[0] = ui_win_srgb_to_lin(22u);
+        clear_rgba[1] = ui_win_srgb_to_lin(22u);
+        clear_rgba[2] = ui_win_srgb_to_lin(24u);
+        clear_rgba[3] = 1.0f;
+    }
+    if (g->shared->can_clear_view) {
+        if (!use_offscreen && tracked && !copy_last_frame(g, dirty, scissor)) scissor = dirty;
+        ID3D11DeviceContext1_ClearView(ctx, (ID3D11View *)rtv, clear_rgba, &scissor, 1u);
+    } else {
+        scissor = (D3D11_RECT){ 0, 0, (LONG)g->px_w, (LONG)g->px_h };
+        dirty = scissor;
+        ID3D11DeviceContext1_ClearRenderTargetView(ctx, rtv, clear_rgba);
+    }
+
+    ID3D11ShaderResourceView *srvs[7];
+    for (uint32_t i = 0u; i < STREAM_COUNT; i++) srvs[i] = g->streams[i].srv;
+    srvs[6] = g->atlas_srv;
+    ID3D11Buffer *cbs[2] = { g->frame_cb, g->draw_cb };
+    D3D11_VIEWPORT vp = { 0.0f, 0.0f, (float)g->px_w, (float)g->px_h, 0.0f, 1.0f };
+    ID3D11DeviceContext1_OMSetRenderTargets(ctx, 1u, &rtv, NULL);
+    ID3D11DeviceContext1_OMSetBlendState(ctx, g->shared->blend_over, NULL, UINT_MAX);
+    ID3D11DeviceContext1_OMSetDepthStencilState(ctx, g->shared->depth_off, 0u);
+    ID3D11DeviceContext1_RSSetState(ctx, g->shared->raster);
+    ID3D11DeviceContext1_RSSetViewports(ctx, 1u, &vp);
+    ID3D11DeviceContext1_RSSetScissorRects(ctx, 1u, &scissor);
+    ID3D11DeviceContext1_IASetInputLayout(ctx, NULL);
+    ID3D11DeviceContext1_IASetPrimitiveTopology(ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D11DeviceContext1_VSSetConstantBuffers(ctx, 0u, 2u, cbs);
+    ID3D11DeviceContext1_PSSetConstantBuffers(ctx, 0u, 2u, cbs);
+    ID3D11DeviceContext1_VSSetShaderResources(ctx, 0u, 7u, srvs);
+    ID3D11DeviceContext1_PSSetShaderResources(ctx, 0u, 7u, srvs);
+    ID3D11DeviceContext1_PSSetSamplers(ctx, 0u, 2u, g->shared->samplers);
+
+    // Base layer, then modal overlay layer: quads -> tris -> images -> strokes -> glyphs per band.
+    draw_layer(
+        g, sf->base_max_band, sf->base_mask,
+        0u, sf->base_q, 0u, sf->base_t, 0u, sf->base_i, g->strokes, 0u, sf->base_s,
+        sf->base_g + sf->ov_g, sf->base_ig, sf->base_ig_bands, sf->base_ig_band_n,
+        0u, sf->base_g, sf->base_g_bands, sf->base_g_band_n, sf->cn
+    );
+    draw_layer(
+        g, sf->ov_max_band, sf->ov_mask,
+        sf->base_q, sf->ov_q, sf->base_t, sf->ov_t, sf->base_i, sf->ov_i, g->strokes, sf->base_s, sf->ov_s,
+        sf->base_g + sf->ov_g + sf->base_ig, sf->ov_ig, sf->ov_ig_bands, sf->ov_ig_band_n,
+        sf->base_g, sf->ov_g, sf->ov_g_bands, sf->ov_g_band_n, sf->cn
+    );
+
+    HRESULT phr = S_OK;
+    if (use_offscreen) {
+        if (g->fence) {
+            phr = ID3D11DeviceContext4_Signal(g->shared->ctx4, g->fence, ++g->fence_next);
+        }
+        ID3D11DeviceContext1_Flush(ctx);
+        ReleaseSRWLockExclusive(&g->shared->ctx_lock);
+        *out_phr = phr;
+        return true;
+    }
+
+    // Unbind our RTV and drop ctx_lock before Present1 so VSync never stalls windows on other threads.
+    ID3D11DeviceContext1_OMSetRenderTargets(ctx, 0u, NULL, NULL);
+    ReleaseSRWLockExclusive(&g->shared->ctx_lock);
+
+    // The dirty box covers the changes of the last SWAPCHAIN_BUFFERS frames, so it is still
+    // right when the compositor skips one. Only an animation waits for the refresh: a single
+    // frame may replace a queued one, so typed text never waits behind other output.
+    bool partial = dirty.left != 0 || dirty.top != 0
+        || dirty.right != (LONG)g->px_w || dirty.bottom != (LONG)g->px_h;
+    DXGI_PRESENT_PARAMETERS pp;
+    memset(&pp, 0, sizeof(pp));
+    pp.DirtyRectsCount = partial ? 1u : 0u;
+    pp.pDirtyRects = partial ? &dirty : NULL;
+    phr = IDXGISwapChain3_Present1(g->swapchain, (flags & 1uLL) != 0uLL ? 1u : 0u, 0u, &pp);
+#ifdef UI_WIN_TEST
+    if (g_test_present_hr != S_OK) {
+        phr = g_test_present_hr;
+        g_test_present_hr = S_OK;
+    }
+#endif
+    if (phr == S_OK) {
+        g->frame_latency_ready = false;
+        g->occluded = false;
+        g->damage.valid = tracked;
+        g->sc_ix = (g->sc_ix + 1u) % SWAPCHAIN_BUFFERS;
+        if (g->fence) {
+            AcquireSRWLockExclusive(&g->shared->ctx_lock);
+            phr = ID3D11DeviceContext4_Signal(g->shared->ctx4, g->fence, ++g->fence_next);
+            ReleaseSRWLockExclusive(&g->shared->ctx_lock);
+        }
+    } else if (phr == DXGI_STATUS_OCCLUDED) {
+        g->occluded = true;
+    }
+    *out_phr = phr;
+    return true;
+}
+
+bool ui_gpu_recover_and_redraw(UiGpu *g, bool *missed_frame_out) {
+    if (missed_frame_out) *missed_frame_out = false;
+    if (!g) return false;
+    if (!check_device_ok(g) || !configure_targets(g)) return false;
+    if (!g->headless && g->last_frame.valid) {
+        D3D11_RECT full = { 0, 0, (LONG)g->px_w, (LONG)g->px_h };
+        HRESULT phr = S_OK;
+        if (!submit_frame(g, false, false, full, full, 0uLL, &phr)) return false;
+        if (phr == DXGI_ERROR_DEVICE_REMOVED || phr == DXGI_ERROR_DEVICE_RESET) {
+            g->frame_latency_ready = false;
+            g->device_lost = true;
+            note_recover_failed(g);
+            return false;
+        }
+    }
+    if (missed_frame_out) *missed_frame_out = g->missed_frame;
+    g->missed_frame = false;
+    return true;
+}
+
+bool ui_gpu_try_unocclude(UiGpu *g) {
+    if (!g || g->headless || !g->occluded || g->device_lost || !g->swapchain || !g->last_frame.valid) {
+        return false;
+    }
+    DXGI_PRESENT_PARAMETERS pp;
+    memset(&pp, 0, sizeof(pp));
+    HRESULT hr = IDXGISwapChain3_Present1(g->swapchain, 0u, DXGI_PRESENT_TEST, &pp);
+    if (hr == DXGI_STATUS_OCCLUDED) return false;
+    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+        g->device_lost = true;
+        g->occluded = false;
+        return false;
+    }
+    if (hr != S_OK) return false;
+    g->occluded = false;
+    g->damage.valid = false;
+    D3D11_RECT full = { 0, 0, (LONG)g->px_w, (LONG)g->px_h };
+    HRESULT phr = S_OK;
+    if (!submit_frame(g, false, false, full, full, 0uLL, &phr)) return false;
+    if (phr == DXGI_ERROR_DEVICE_REMOVED || phr == DXGI_ERROR_DEVICE_RESET) {
+        g->frame_latency_ready = false;
+        g->device_lost = true;
+        note_recover_failed(g);
+        return false;
+    }
+    return phr == S_OK;
+}
+
 uint64_t ui_gpu_render(
     UiGpu *g,
     const QuadInst *quads, uint32_t quad_count,
@@ -1117,8 +1465,11 @@ uint64_t ui_gpu_render(
     uint32_t ic_prefix = g->icon_run_prefix;
     g->icon_run_prefix = 0u;
     if (ic_prefix > run_count) ic_prefix = run_count;
-    if (!check_device_ok(g) || !configure_targets(g)) return 0uLL;
     bool use_offscreen = g->headless || ((flags & UI_PRESENT_OFFSCREEN) != 0u);
+    if (!check_device_ok(g) || !configure_targets(g)) {
+        if (!use_offscreen) g->missed_frame = true;
+        return 0uLL;
+    }
     if (!use_offscreen) {
         wait_frame_latency(g, FRAME_LATENCY_WAIT_MS);
     }
@@ -1148,13 +1499,13 @@ uint64_t ui_gpu_render(
     uint32_t fb_cn = clips ? (clip_count < g->clip_cap ? clip_count : g->clip_cap) : 0u;
     if (fb_cn > 0u) memcpy(g->clips, clips, (size_t)fb_cn * sizeof(ClipRect));
 
-    uint32_t base_mask[UI_BAND_MASK_WORDS], ov_mask[UI_BAND_MASK_WORDS];
+    UiSavedFrame *sf = &g->last_frame;
     uint32_t part_base_m[UI_BAND_MASK_WORDS], part_ov_m[UI_BAND_MASK_WORDS];
     uint32_t part_base_q = 0u, base_q_max = 0u, ov_q = 0u, ov_q_max = 0u;
     uint32_t q_cap = (g->quad_cap > qn) ? (g->quad_cap - qn) : 0u;
     ui_partition_quads_banded(quads, quad_count, fb_cn, g->quads + qn, q_cap,
-        &part_base_q, &base_q_max, base_mask, &ov_q, &ov_q_max, ov_mask);
-    if (qn > 0u) ui_band_mask_set(base_mask, 0u);
+        &part_base_q, &base_q_max, sf->base_mask, &ov_q, &ov_q_max, sf->ov_mask);
+    if (qn > 0u) ui_band_mask_set(sf->base_mask, 0u);
     uint32_t base_q = qn + part_base_q;
     qn = base_q + ov_q;
 
@@ -1162,43 +1513,40 @@ uint64_t ui_gpu_render(
     uint32_t base_i = 0u, base_i_max = 0u, ov_i = 0u, ov_i_max = 0u;
     ui_partition_images_banded(images, image_count, fb_cn, g->imgs, g->img_cap,
         &base_i, &base_i_max, part_base_m, &ov_i, &ov_i_max, part_ov_m);
-    ui_band_mask_or(base_mask, part_base_m);
-    ui_band_mask_or(ov_mask, part_ov_m);
+    ui_band_mask_or(sf->base_mask, part_base_m);
+    ui_band_mask_or(sf->ov_mask, part_ov_m);
     uint32_t in_n = base_i + ov_i;
 
     // 3. Partition triangles (base then overlay, band-sorted, dropping out-of-range clip slots).
     uint32_t base_t = 0u, base_t_max = 0u, ov_t = 0u, ov_t_max = 0u;
     ui_partition_tris_banded(tris, tri_count, fb_cn, g->tris, g->tri_cap,
         &base_t, &base_t_max, part_base_m, &ov_t, &ov_t_max, part_ov_m);
-    ui_band_mask_or(base_mask, part_base_m);
-    ui_band_mask_or(ov_mask, part_ov_m);
+    ui_band_mask_or(sf->base_mask, part_base_m);
+    ui_band_mask_or(sf->ov_mask, part_ov_m);
     uint32_t tn = base_t + ov_t;
 
-    // 4. Partition strokes (fast direct path when base-before-overlay, valid clip slots, and
-    // non-decreasing bands; otherwise lazy CPU buffer via ui_partition_strokes_banded).
+    // 4. Partition strokes into g->strokes (allocated lazily only when strokes are present).
     uint32_t sn = strokes ? (stroke_count < MAX_STROKES ? stroke_count : MAX_STROKES) : 0u;
     uint32_t base_s = 0u, base_s_max = 0u, ov_s = 0u, ov_s_max = 0u;
-    bool strokes_sorted = true;
     if (sn > 0u) {
-        strokes_sorted = strokes_direct_banded(strokes, sn, stroke_count, MAX_STROKES, fb_cn,
+        bool strokes_sorted = strokes_direct_banded(strokes, sn, stroke_count, MAX_STROKES, fb_cn,
             &base_s, &base_s_max, part_base_m, &ov_s_max, part_ov_m);
-        if (strokes_sorted) {
-            ov_s = sn - base_s;
-            ui_band_mask_or(base_mask, part_base_m);
-            ui_band_mask_or(ov_mask, part_ov_m);
-        } else {
-            if (!g->strokes) g->strokes = calloc(MAX_STROKES, sizeof(StrokeInst));
-            if (g->strokes) {
+        if (!g->strokes) g->strokes = calloc(MAX_STROKES, sizeof(StrokeInst));
+        if (g->strokes) {
+            if (strokes_sorted) {
+                memcpy(g->strokes, strokes, (size_t)sn * sizeof(StrokeInst));
+                ov_s = sn - base_s;
+            } else {
                 ui_partition_strokes_banded(strokes, stroke_count, fb_cn, g->strokes, MAX_STROKES,
                     &base_s, &base_s_max, part_base_m, &ov_s, &ov_s_max, part_ov_m);
-                ui_band_mask_or(base_mask, part_base_m);
-                ui_band_mask_or(ov_mask, part_ov_m);
                 sn = base_s + ov_s;
-            } else {
-                sn = 0u;
-                base_s = 0u;
-                ov_s = 0u;
             }
+            ui_band_mask_or(sf->base_mask, part_base_m);
+            ui_band_mask_or(sf->ov_mask, part_ov_m);
+        } else {
+            sn = 0u;
+            base_s = 0u;
+            ov_s = 0u;
         }
     }
 
@@ -1218,8 +1566,8 @@ uint64_t ui_gpu_render(
                 if (rb > base_r_max) base_r_max = rb;
             }
         }
-        ui_band_mask_or(base_mask, base_r_mask);
-        ui_band_mask_or(ov_mask, ov_r_mask);
+        ui_band_mask_or(sf->base_mask, base_r_mask);
+        ui_band_mask_or(sf->ov_mask, ov_r_mask);
     }
 
     uint32_t base_max_band = base_q_max;
@@ -1235,174 +1583,125 @@ uint64_t ui_gpu_render(
     if (ov_r_max > ov_max_band) ov_max_band = ov_r_max;
 
     // 6. Shape DirectWrite text runs into base + overlay glyphs (ascending by band when banded).
+    // If the glyph atlas fills mid-frame, reset it once and re-shape this whole frame cleanly.
     uint32_t cn = fb_cn;
-    UiGlyphBand base_g_bands[UI_MAX_DRAW_BAND + 1u];
-    UiGlyphBand ov_g_bands[UI_MAX_DRAW_BAND + 1u];
-    uint32_t base_g_band_n = 0u, ov_g_band_n = 0u;
+    uint32_t base_g = 0u, ov_g = 0u, base_ig = 0u, ov_ig = 0u;
     const TextRun *caller_runs = runs ? (runs + ic_prefix) : NULL;
     uint32_t caller_rn = run_count - ic_prefix;
-    uint32_t base_g = shape_layer_glyphs(
-        g->text, caller_runs, caller_rn, text_bytes, text_len, false, base_max_band, base_r_mask,
-        g->glyphs, 0u, g->glyph_cap, g->clips, &cn, g->clip_cap, fb_cn, base_g_bands, &base_g_band_n
-    );
-    uint32_t ov_g = shape_layer_glyphs(
-        g->text, caller_runs, caller_rn, text_bytes, text_len, true, ov_max_band, ov_r_mask,
-        g->glyphs, base_g, g->glyph_cap, g->clips, &cn, g->clip_cap, fb_cn, ov_g_bands, &ov_g_band_n
-    );
-    UiGlyphBand base_ig_bands[UI_MAX_DRAW_BAND + 1u];
-    UiGlyphBand ov_ig_bands[UI_MAX_DRAW_BAND + 1u];
-    uint32_t base_ig_band_n = 0u, ov_ig_band_n = 0u;
-    uint32_t base_ig = 0u, ov_ig = 0u;
-    if (ic_prefix > 0u && runs) {
-        base_ig = shape_layer_glyphs(
-            g->text, runs, ic_prefix, text_bytes, text_len, false, base_max_band, base_r_mask,
-            g->glyphs, base_g + ov_g, g->glyph_cap, g->clips, &cn, g->clip_cap, fb_cn, base_ig_bands, &base_ig_band_n
+    for (int pass = 0; pass < 2; pass++) {
+        cn = fb_cn;
+        sf->base_g_band_n = 0u;
+        sf->ov_g_band_n = 0u;
+        sf->base_ig_band_n = 0u;
+        sf->ov_ig_band_n = 0u;
+        base_ig = 0u;
+        ov_ig = 0u;
+        base_g = shape_layer_glyphs(
+            g->text, caller_runs, caller_rn, text_bytes, text_len, false, base_max_band, base_r_mask,
+            g->glyphs, 0u, g->glyph_cap, g->clips, &cn, g->clip_cap, fb_cn, sf->base_g_bands, &sf->base_g_band_n
         );
-        ov_ig = shape_layer_glyphs(
-            g->text, runs, ic_prefix, text_bytes, text_len, true, ov_max_band, ov_r_mask,
-            g->glyphs, base_g + ov_g + base_ig, g->glyph_cap, g->clips, &cn, g->clip_cap, fb_cn, ov_ig_bands, &ov_ig_band_n
+        ov_g = shape_layer_glyphs(
+            g->text, caller_runs, caller_rn, text_bytes, text_len, true, ov_max_band, ov_r_mask,
+            g->glyphs, base_g, g->glyph_cap, g->clips, &cn, g->clip_cap, fb_cn, sf->ov_g_bands, &sf->ov_g_band_n
         );
+        if (ic_prefix > 0u && runs) {
+            base_ig = shape_layer_glyphs(
+                g->text, runs, ic_prefix, text_bytes, text_len, false, base_max_band, base_r_mask,
+                g->glyphs, base_g + ov_g, g->glyph_cap, g->clips, &cn, g->clip_cap, fb_cn, sf->base_ig_bands, &sf->base_ig_band_n
+            );
+            ov_ig = shape_layer_glyphs(
+                g->text, runs, ic_prefix, text_bytes, text_len, true, ov_max_band, ov_r_mask,
+                g->glyphs, base_g + ov_g + base_ig, g->glyph_cap, g->clips, &cn, g->clip_cap, fb_cn, sf->ov_ig_bands, &sf->ov_ig_band_n
+            );
+        }
+        if (pass == 0 && ui_text_atlas_full(g->text)) {
+            ui_text_begin_frame(g->text);
+            continue;
+        }
+        break;
     }
     uint32_t gn = base_g + ov_g + base_ig + ov_ig;
 
-    const StrokeInst *s_src = strokes_sorted ? strokes : g->strokes;
-    // Without the tracker (out of memory) every frame is a full one.
-    bool tracked = !use_offscreen && ui_damage_begin(
-        &g->damage, g->px_w, g->px_h, g->scale,
-        ui_damage_mix(ui_text_atlas_epoch(g->text), g->image_epoch)
+    sf->qn = qn; sf->base_q = base_q; sf->ov_q = ov_q;
+    sf->tn = tn; sf->base_t = base_t; sf->ov_t = ov_t;
+    sf->in_n = in_n; sf->base_i = base_i; sf->ov_i = ov_i;
+    sf->sn = sn; sf->base_s = base_s; sf->ov_s = ov_s;
+    sf->gn = gn; sf->base_g = base_g; sf->ov_g = ov_g; sf->base_ig = base_ig; sf->ov_ig = ov_ig;
+    sf->cn = cn;
+    sf->base_max_band = base_max_band;
+    sf->ov_max_band = ov_max_band;
+    sf->valid = true;
+
+    // Without the tracker (out of memory or no ClearView) every frame is a full one.
+    uint64_t dmg_seed = ui_damage_mix(
+        ui_damage_mix(ui_text_atlas_epoch(g->text), g->image_epoch),
+        ((uint64_t)g->width_pt << 32) | (uint64_t)g->height_pt
+    );
+    bool tracked = !use_offscreen && g->shared->can_clear_view && ui_damage_begin(
+        &g->damage, g->px_w, g->px_h, g->scale, dmg_seed
     );
     if (tracked) {
         UiDamage *d = &g->damage;
         ui_damage_quads(d, g->quads, qn, g->clips, cn);
         ui_damage_tris(d, g->tris, tn, g->clips, cn);
         ui_damage_images(d, g->imgs, in_n, g->clips, cn, g->frame_ix);
-        ui_damage_strokes(d, s_src, sn, g->clips, cn);
-        damage_layer_glyphs(d, g->glyphs, 0u, base_g, base_g_bands, base_g_band_n, g->clips, cn, 0u);
-        damage_layer_glyphs(d, g->glyphs, base_g, ov_g, ov_g_bands, ov_g_band_n, g->clips, cn, 1u);
-        damage_layer_glyphs(d, g->glyphs, base_g + ov_g, base_ig, base_ig_bands, base_ig_band_n, g->clips, cn, 2u);
-        damage_layer_glyphs(d, g->glyphs, base_g + ov_g + base_ig, ov_ig, ov_ig_bands, ov_ig_band_n, g->clips, cn, 3u);
-        if (!ui_damage_end(d)) return 1uLL; // The window already shows this frame.
+        ui_damage_strokes(d, g->strokes, sn, g->clips, cn);
+        damage_layer_glyphs(d, g->glyphs, 0u, base_g, sf->base_g_bands, sf->base_g_band_n, g->clips, cn, 0u);
+        damage_layer_glyphs(d, g->glyphs, base_g, ov_g, sf->ov_g_bands, sf->ov_g_band_n, g->clips, cn, 1u);
+        damage_layer_glyphs(d, g->glyphs, base_g + ov_g, base_ig, sf->base_ig_bands, sf->base_ig_band_n, g->clips, cn, 2u);
+        damage_layer_glyphs(d, g->glyphs, base_g + ov_g + base_ig, ov_ig, sf->ov_ig_bands, sf->ov_ig_band_n, g->clips, cn, 3u);
+        if (!ui_damage_end(d)) {
+            g->missed_frame = false;
+            return 1uLL; // The window already shows this frame.
+        }
         d->valid = false; // Until this frame is presented.
     }
 
-    // 7. Choose the target, then upload this frame's data.
+    // 7. Compute dirty/scissor rects and submit this frame.
     uint64_t t0 = now_us();
-    if (!fit_atlas(g)) return 0uLL;
-    ID3D11RenderTargetView *rtv = NULL;
     D3D11_RECT scissor = { 0, 0, (LONG)g->px_w, (LONG)g->px_h };
     D3D11_RECT dirty = scissor;
-    if (use_offscreen) {
-        if (!ensure_offscreen(g)) return 0uLL;
-        rtv = g->target_rtv;
-    } else {
-        if (!g->swapchain || !g->sc_rtv) return 0uLL;
-        if (tracked) {
-            UiDamageRect old = ui_damage_take(&g->damage, g->sc_ix), dr = g->damage.changed;
-            dirty = (D3D11_RECT){ old.x0, old.y0, old.x1, old.y1 };
-            scissor = (D3D11_RECT){ dr.x0, dr.y0, dr.x1, dr.y1 };
-        }
-        rtv = g->sc_rtv;
+    if (!use_offscreen && tracked) {
+        UiDamageRect old = ui_damage_take(&g->damage, g->sc_ix), dr = g->damage.changed;
+        dirty = (D3D11_RECT){ old.x0, old.y0, old.x1, old.y1 };
+        scissor = (D3D11_RECT){ dr.x0, dr.y0, dr.x1, dr.y1 };
     }
-
-    ID3D11DeviceContext1 *ctx = g->shared->ctx;
-    AcquireSRWLockExclusive(&g->shared->ctx_lock);
-    FrameUniforms u = {
-        .viewport_pt = { (float)g->width_pt, (float)g->height_pt },
-        .scale = g->scale,
-        .frame_ix = g->frame_ix++,
-    };
-    write_cb(ctx, g->frame_cb, &u, sizeof(u));
-    bool wrote = stream_write(g, STREAM_QUADS, g->quads, qn, sizeof(QuadInst))
-        && stream_write(g, STREAM_TRIS, g->tris, tn, sizeof(TriInst))
-        && stream_write(g, STREAM_GLYPHS, g->glyphs, gn, sizeof(GlyphInst))
-        && stream_write(g, STREAM_CLIPS, g->clips, cn, sizeof(ClipRect))
-        && stream_write(g, STREAM_STROKES, s_src, sn, sizeof(StrokeInst))
-        && stream_write(g, STREAM_IMAGES, g->imgs, in_n, sizeof(ImageInst));
-    if (!wrote) {
-        ReleaseSRWLockExclusive(&g->shared->ctx_lock);
+    HRESULT phr = S_OK;
+    if (!submit_frame(g, use_offscreen, tracked, dirty, scissor, flags, &phr)) {
+        if (!use_offscreen && g->shared && g->shared->device
+            && ID3D11Device_GetDeviceRemovedReason(g->shared->device) != S_OK) {
+            g->device_lost = true;
+            g->missed_frame = true;
+            note_recover_failed(g);
+        }
         return 0uLL;
     }
-    uint32_t dy0 = 0u, dy1 = 0u;
-    if (ui_text_take_dirty(g->text, &dy0, &dy1) && dy1 > dy0) {
-        upload_atlas_rows(g, dy0, dy1);
-    }
-
-    // 8. Clear target: opaque dark backing in headless/HWND mode, transparent alpha=0 for DComp.
-    float clear_rgba[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    if (g->surf.kind != UI_WIN_SURFACE_DCOMP || use_offscreen) {
-        clear_rgba[0] = ui_win_srgb_to_lin(22u);
-        clear_rgba[1] = ui_win_srgb_to_lin(22u);
-        clear_rgba[2] = ui_win_srgb_to_lin(24u);
-        clear_rgba[3] = 1.0f;
-    }
-    if (!copy_last_frame(g, dirty, scissor)) scissor = dirty;
-    ID3D11DeviceContext1_ClearView(ctx, (ID3D11View *)rtv, clear_rgba, &scissor, 1u);
-
-    ID3D11ShaderResourceView *srvs[7];
-    for (uint32_t i = 0u; i < STREAM_COUNT; i++) srvs[i] = g->streams[i].srv;
-    srvs[6] = g->atlas_srv;
-    ID3D11Buffer *cbs[2] = { g->frame_cb, g->draw_cb };
-    D3D11_VIEWPORT vp = { 0.0f, 0.0f, (float)g->px_w, (float)g->px_h, 0.0f, 1.0f };
-    ID3D11DeviceContext1_OMSetRenderTargets(ctx, 1u, &rtv, NULL);
-    ID3D11DeviceContext1_OMSetBlendState(ctx, g->shared->blend_over, NULL, UINT_MAX);
-    ID3D11DeviceContext1_OMSetDepthStencilState(ctx, g->shared->depth_off, 0u);
-    ID3D11DeviceContext1_RSSetState(ctx, g->shared->raster);
-    ID3D11DeviceContext1_RSSetViewports(ctx, 1u, &vp);
-    ID3D11DeviceContext1_RSSetScissorRects(ctx, 1u, &scissor);
-    ID3D11DeviceContext1_IASetInputLayout(ctx, NULL);
-    ID3D11DeviceContext1_IASetPrimitiveTopology(ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    ID3D11DeviceContext1_VSSetConstantBuffers(ctx, 0u, 2u, cbs);
-    ID3D11DeviceContext1_PSSetConstantBuffers(ctx, 0u, 2u, cbs);
-    ID3D11DeviceContext1_VSSetShaderResources(ctx, 0u, 7u, srvs);
-    ID3D11DeviceContext1_PSSetShaderResources(ctx, 0u, 7u, srvs);
-    ID3D11DeviceContext1_PSSetSamplers(ctx, 0u, 2u, g->shared->samplers);
-
-    // Base layer, then modal overlay layer: quads -> tris -> images -> strokes -> glyphs per band.
-    draw_layer(
-        g, base_max_band, base_mask,
-        0u, base_q, 0u, base_t, 0u, base_i, s_src, 0u, base_s,
-        base_g + ov_g, base_ig, base_ig_bands, base_ig_band_n,
-        0u, base_g, base_g_bands, base_g_band_n, cn
-    );
-    draw_layer(
-        g, ov_max_band, ov_mask,
-        base_q, ov_q, base_t, ov_t, base_i, ov_i, s_src, base_s, ov_s,
-        base_g + ov_g + base_ig, ov_ig, ov_ig_bands, ov_ig_band_n,
-        base_g, ov_g, ov_g_bands, ov_g_band_n, cn
-    );
-
-    HRESULT phr = S_OK;
-    if (!use_offscreen) {
-        // The dirty box covers the changes of the last SWAPCHAIN_BUFFERS frames, so it is still
-        // right when the compositor skips one. Only an animation waits for the refresh: a single
-        // frame may replace a queued one, so typed text never waits behind other output.
-        bool partial = dirty.left != 0 || dirty.top != 0
-            || dirty.right != (LONG)g->px_w || dirty.bottom != (LONG)g->px_h;
-        DXGI_PRESENT_PARAMETERS pp;
-        memset(&pp, 0, sizeof(pp));
-        pp.DirtyRectsCount = partial ? 1u : 0u;
-        pp.pDirtyRects = partial ? &dirty : NULL;
-        phr = IDXGISwapChain3_Present1(g->swapchain, (flags & 1uLL) != 0uLL ? 1u : 0u, 0u, &pp);
-        if (SUCCEEDED(phr)) {
-            g->frame_latency_ready = false;
-            g->damage.valid = tracked;
-            g->sc_ix = (g->sc_ix + 1u) % SWAPCHAIN_BUFFERS;
-        }
-    }
-    if (SUCCEEDED(phr) && g->fence) {
-        phr = ID3D11DeviceContext4_Signal(g->shared->ctx4, g->fence, ++g->fence_next);
-    }
-    if (use_offscreen) ID3D11DeviceContext1_Flush(ctx);
-    ReleaseSRWLockExclusive(&g->shared->ctx_lock);
     if (phr == DXGI_ERROR_DEVICE_REMOVED || phr == DXGI_ERROR_DEVICE_RESET) {
         g->frame_latency_ready = false;
         g->device_lost = true;
+        // On a first device loss (no active backoff), try one immediate recovery + full redraw.
+        if (g->recover_backoff_us == 0uLL && ui_gpu_recover_device_removed(g) && configure_targets(g)) {
+            D3D11_RECT full = { 0, 0, (LONG)g->px_w, (LONG)g->px_h };
+            if (submit_frame(g, use_offscreen, false, full, full, flags, &phr)
+                && (use_offscreen || phr == S_OK)) {
+                g->missed_frame = false;
+                uint64_t t1 = now_us();
+                return t1 >= t0 ? (t1 - t0) : 0uLL;
+            }
+            if (phr == DXGI_ERROR_DEVICE_REMOVED || phr == DXGI_ERROR_DEVICE_RESET) {
+                g->frame_latency_ready = false;
+                g->device_lost = true;
+                note_recover_failed(g);
+            }
+            return 0uLL;
+        }
         note_recover_failed(g);
         return 0uLL;
     }
 
+    if (!use_offscreen && phr == S_OK) g->missed_frame = false;
     uint64_t t1 = now_us();
-    if (g->recover_backoff_us != 0uLL) {
+    if (g->recover_backoff_us != 0uLL && (use_offscreen || phr == S_OK)) {
         g->healthy_presents++;
         if (g->healthy_presents >= RECOVER_HEALTHY_PRESENTS) {
             g->recover_backoff_us = 0uLL;
@@ -1420,14 +1719,18 @@ bool ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t
     return g ? ui_text_register_face(g->text, face, spec, spec_len, weight) : false;
 }
 
+bool ui_gpu_set_face_features(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len) {
+    return g ? ui_text_set_face_features(g->text, face, spec, spec_len) : false;
+}
+
 uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h) {
     if (!g || !rgba || w == 0u || h == 0u || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM) return 0u;
     uint64_t need = (uint64_t)w * (uint64_t)h * 4uLL;
-    if (len < need) return 0u;
+    if (len < need || need > (uint64_t)SIZE_MAX) return 0u;
     uint32_t slot = 0u;
     if (image == 0u) {
         for (uint32_t i = 0u; i < MAX_IMAGES; i++) {
-            if (!g->images[i].srv) { slot = i + 1u; break; }
+            if (!g->images[i].srv && !g->images[i].pixels) { slot = i + 1u; break; }
         }
         if (slot == 0u) return 0u;
     } else if (image <= MAX_IMAGES) {
@@ -1436,17 +1739,30 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
         return 0u;
     }
 
-    ID3D11ShaderResourceView *srv = upload_rgba(g, rgba, w, h, w * 4u, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
-    if (!srv) return 0u;
-    COM_RELEASE(g->images[slot - 1u].srv);
+    uint8_t *copy = malloc((size_t)need);
+    if (!copy) return 0u;
+    memcpy(copy, rgba, (size_t)need);
+    ID3D11ShaderResourceView *srv = upload_rgba(g, copy, w, h, w * 4u, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+    if (!srv) {
+        free(copy);
+        return 0u;
+    }
+    tex_slot_free(&g->images[slot - 1u]);
     g->image_epoch++;
-    g->images[slot - 1u] = (TexSlot){ .srv = srv };
+    g->images[slot - 1u] = (TexSlot){
+        .srv = srv,
+        .pixels = copy,
+        .w = w,
+        .h = h,
+        .row_bytes = w * 4u,
+        .fmt = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    };
     return slot;
 }
 
 void ui_gpu_release_image(UiGpu *g, uint32_t image) {
     if (!g || image == 0u || image > MAX_IMAGES) return;
-    COM_RELEASE(g->images[image - 1u].srv);
+    tex_slot_free(&g->images[image - 1u]);
     g->image_epoch++;
 }
 
@@ -1459,19 +1775,33 @@ bool ui_gpu_upload_external_pixels(
         return false;
     }
     uint32_t rb = row_bytes >= w * 4u ? row_bytes : w * 4u;
-    if ((uint64_t)rb * (uint64_t)h > pixels_len) return false;
+    uint64_t total = (uint64_t)rb * (uint64_t)h;
+    if (total > pixels_len || total > (uint64_t)SIZE_MAX) return false;
     DXGI_FORMAT fmt = (order == PixelOrder_Bgra8) ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
-    ID3D11ShaderResourceView *srv = upload_rgba(g, pixels, w, h, rb, fmt);
-    if (!srv) return false;
-    COM_RELEASE(g->externals[slot - 1u].srv);
+    uint8_t *copy = malloc((size_t)total);
+    if (!copy) return false;
+    memcpy(copy, pixels, (size_t)total);
+    ID3D11ShaderResourceView *srv = upload_rgba(g, copy, w, h, rb, fmt);
+    if (!srv) {
+        free(copy);
+        return false;
+    }
+    tex_slot_free(&g->externals[slot - 1u]);
     g->image_epoch++;
-    g->externals[slot - 1u] = (TexSlot){ .srv = srv };
+    g->externals[slot - 1u] = (TexSlot){
+        .srv = srv,
+        .pixels = copy,
+        .w = w,
+        .h = h,
+        .row_bytes = rb,
+        .fmt = fmt,
+    };
     return true;
 }
 
 bool ui_gpu_clear_external_texture(UiGpu *g, uint32_t slot) {
     if (!g || slot == 0u || slot > UI_MAX_EXTERNAL) return false;
-    COM_RELEASE(g->externals[slot - 1u].srv);
+    tex_slot_free(&g->externals[slot - 1u]);
     g->image_epoch++;
     return true;
 }

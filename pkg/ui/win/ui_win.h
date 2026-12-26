@@ -107,7 +107,9 @@ UiText        *ui_text_create(float scale);
 void           ui_text_destroy(UiText *t);
 void           ui_text_set_scale(UiText *t, float scale);
 void           ui_text_begin_frame(UiText *t);
+bool           ui_text_atlas_full(const UiText *t);
 bool           ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
+bool           ui_text_set_face_features(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len);
 bool           ui_text_has_icon_face(const UiText *t);
 // Returns DWRITE_FONT_STYLE (0 normal, 1 oblique, 2 italic) for a registered slot, or UINT32_MAX if unset.
 uint32_t       ui_text_face_style(const UiText *t, uint32_t face);
@@ -185,6 +187,7 @@ uint64_t ui_gpu_render(
     uint64_t flags
 );
 bool     ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
+bool     ui_gpu_set_face_features(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len);
 uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h);
 void     ui_gpu_release_image(UiGpu *g, uint32_t image);
 bool     ui_gpu_upload_external_pixels(
@@ -212,6 +215,10 @@ bool     ui_gpu_is_warp(const UiGpu *g);
 uint64_t ui_gpu_device_removed_count(const UiGpu *g);
 uint64_t ui_gpu_recover_backoff_us(const UiGpu *g);
 bool     ui_gpu_recover_device_removed(UiGpu *g);
+void    *ui_gpu_device_removed_handle(const UiGpu *g);
+bool     ui_gpu_needs_recovery(UiGpu *g, uint32_t *wait_ms_out);
+bool     ui_gpu_recover_and_redraw(UiGpu *g, bool *missed_frame_out);
+bool     ui_gpu_try_unocclude(UiGpu *g);
 // Drains ID3D11InfoQueue (when BLOOD_UI_D3D11_DEBUG=1 is active), logs any messages to stderr,
 // and returns the number of Error/Corruption/Warning messages observed.
 uint64_t ui_gpu_debug_error_count(const UiGpu *g);
