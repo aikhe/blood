@@ -1567,8 +1567,12 @@ test "OSC 133 prompt marks snapshot exit status, render gutter marks, and coales
     assert count_scrollbar_quads(shell, PROMPT_MARK_WIDTH_PT) == 4
 
     app.pane.prompt_marks_enabled = false
-    let _ = scene.step_with(app, mut shell, text, rnt_app_draw)
-    assert scene.rect_of(marks_id) is .None
+    let off_scene = ui.Scene.open<u8>(256, 400.0, 140.0)
+    defer off_scene.close()
+    off_scene.prefer(.Instant)
+    let off_shell = ui.Window.headless(.Dark)
+    let _ = off_scene.step_with(app, mut off_shell, text, rnt_app_draw)
+    assert off_scene.rect_of(marks_id) is .None
     app.pane.prompt_marks_enabled = true
 
     // Narrow pad_x (< 7 pt) skips gutter marks so they never overlap column 0.
