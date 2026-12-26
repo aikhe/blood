@@ -1404,17 +1404,20 @@ static bool submit_frame(
 bool ui_gpu_recover_and_redraw(UiGpu *g, bool *missed_frame_out) {
     if (missed_frame_out) *missed_frame_out = false;
     if (!g) return false;
-    if (!check_device_ok(g) || !configure_targets(g)) return false;
-    if (!g->headless && g->last_frame.valid) {
+    if (!check_device_ok(g)) return false;
+    bool ok = configure_targets(g);
+    if (ok && !g->headless && g->last_frame.valid) {
         D3D11_RECT full = { 0, 0, (LONG)g->px_w, (LONG)g->px_h };
         HRESULT phr = S_OK;
-        if (!submit_frame(g, false, false, full, full, 0uLL, &phr)) return false;
-        if (phr == DXGI_ERROR_DEVICE_REMOVED || phr == DXGI_ERROR_DEVICE_RESET) {
-            g->frame_latency_ready = false;
-            g->device_lost = true;
-            note_recover_failed(g);
-            return false;
-        }
+        ok = submit_frame(g, false, false, full, full, 0uLL, &phr)
+            && phr != DXGI_ERROR_DEVICE_REMOVED && phr != DXGI_ERROR_DEVICE_RESET;
+    }
+    if (!ok) {
+        // Back off before the next try, so a device that keeps failing doesn't keep a core busy.
+        g->frame_latency_ready = false;
+        g->device_lost = true;
+        note_recover_failed(g);
+        return false;
     }
     if (missed_frame_out) *missed_frame_out = g->missed_frame;
     g->missed_frame = false;
