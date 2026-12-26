@@ -737,7 +737,75 @@ static bool test_tdr_backoff(void) {
            green, (unsigned long long)errs, ok ? "ok" : "FAILED");
     return ok;
 }
+
+void ui_gpu_test_inject_present_hr(HRESULT hr);
+void ui_gpu_test_signal_device_removed(UiGpu *g);
+void ui_gpu_test_set_can_clear_view(UiGpu *g, bool enable);
+
+static void draw_quad(UiGpu *g, const QuadInst *q) {
+    (void)ui_gpu_render(g, q, 1u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+}
+
+// A frame Windows did not show is drawn again, an idle window recovers from a lost device,
+// and drivers that cannot clear parts of a surface get whole frames.
+static bool test_missed_frames(void) {
+    UiWinSurface surf = { .kind = UI_WIN_SURFACE_DCOMP, .hwnd = NULL, .prefer_warp = false };
+    UiGpu *g = ui_gpu_create(&surf, 64u, 64u, 1.0f);
+    if (!g) {
+        printf("smoke_win[missed_frames]: skipped (no composition swapchain)\n");
+        return true;
+    }
+    QuadInst q = make_quad(0.0f, 0.0f, 64.0f, 64.0f, 30u, 210u, 60u, 0.0f);
+    draw_quad(g, &q);
+    q = make_quad(0.0f, 0.0f, 64.0f, 64.0f, 210u, 40u, 30u, 0.0f);
+    ui_gpu_test_inject_present_hr(DXGI_STATUS_OCCLUDED);
+    draw_quad(g, &q);
+    bool shown = ui_gpu_try_unocclude(g) && !ui_gpu_try_unocclude(g);
+
+    ui_gpu_test_signal_device_removed(g);
+    uint32_t wait_ms = 1u;
+    bool missed = true;
+    bool recovered = ui_gpu_needs_recovery(g, &wait_ms) && wait_ms == 0u
+        && ui_gpu_recover_and_redraw(g, &missed) && !missed && !ui_gpu_needs_recovery(g, NULL);
+
+    ui_gpu_test_set_can_clear_view(g, false);
+    for (uint8_t i = 0u; i < 4u; i++) {
+        q = make_quad(0.0f, 0.0f, 64.0f, 64.0f, (uint8_t)(i * 60u), 40u, 30u, 0.0f);
+        draw_quad(g, &q);
+    }
+    ui_gpu_test_set_can_clear_view(g, true);
+    uint64_t errs = ui_gpu_debug_error_count(g);
+    ui_gpu_destroy(g);
+    bool ok = shown && recovered && errs == 0uLL;
+    printf("smoke_win[missed_frames]: shown=%d recovered=%d d3d11_errs=%llu -> %s\n",
+           shown, recovered, (unsigned long long)errs, ok ? "ok" : "FAILED");
+    return ok;
+}
 #endif
+
+// Turning off Calibri's "ti" ligature changes the text, and an empty list brings it back.
+static bool test_font_features(void) {
+    enum { W = 200u, H = 40u };
+    UiWinSurface surf = { .kind = UI_WIN_SURFACE_HEADLESS, .hwnd = NULL, .prefer_warp = true };
+    UiGpu *g = ui_gpu_create(&surf, W, H, 1.0f);
+    if (!g) return false;
+    static const uint8_t family[] = "Calibri", text[] = "titation ti ti", off[] = "-liga";
+    static uint8_t px[3][W * H * 4u];
+    bool set = ui_gpu_register_face(g, UI_FACE_USER, family, sizeof(family) - 1u, 0u)
+        && !ui_gpu_set_face_features(g, UI_FACE_USER, (const uint8_t *)"-lig", 4u);
+    QuadInst back = make_quad(0.0f, 0.0f, (float)W, (float)H, 0u, 0u, 0u, 0.0f);
+    TextRun run = make_run(4.0f, 4.0f, 190.0f, 32.0f, 0u, sizeof(text) - 1u, 24u, UI_FACE_USER);
+    for (uint32_t i = 0u; i < 3u && set; i++) {
+        set = ui_gpu_set_face_features(g, UI_FACE_USER, off, i == 1u ? sizeof(off) - 1u : 0u);
+        (void)ui_gpu_render(g, &back, 1u, NULL, 0u, &run, 1u, text, sizeof(text) - 1u, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+        set = ui_gpu_read_pixels(g, px[i], sizeof(px[i])) == sizeof(px[i]) && set;
+    }
+    ui_gpu_destroy(g);
+    bool changed = memcmp(px[0], px[1], sizeof(px[0])) != 0, restored = memcmp(px[0], px[2], sizeof(px[0])) == 0;
+    bool ok = set && changed && restored;
+    printf("smoke_win[font_features]: set=%d changed=%d restored=%d -> %s\n", set, changed, restored, ok ? "ok" : "FAILED");
+    return ok;
+}
 
 int main(int argc, char **argv) {
     bool headless_render = false;
@@ -785,7 +853,9 @@ int main(int argc, char **argv) {
         all_ok = test_two_window_shared_recovery(true) && all_ok;
 #ifdef UI_WIN_TEST
         all_ok = test_tdr_backoff() && all_ok;
+        all_ok = test_missed_frames() && all_ok;
 #endif
+        all_ok = test_font_features() && all_ok;
         all_ok = test_zero_handle_leaks(true) && all_ok;
         all_ok = test_dcomp_resize_zero_handle_leaks(true) && all_ok;
     }
