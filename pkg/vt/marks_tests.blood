@@ -666,3 +666,32 @@ test "PromptMarks skips sequence 0 and stays non-mono across u64 rollover evicti
     m.record(mk_mark(5002, MAX_PROMPT_MARKS + 2, 0, .Output { exit_code: .Some(17) }))
     assert m.exit_code_at(m.len() - 2) == .Some(17) && m.last_prompt_seq == 2
 }
+
+test "erasing the screen drops its prompts and keeps output marks and scrollback prompts" {
+    let t = Terminal.new(4u64, 20u64)
+    for _ in 0u64..6u64 {
+        t.feed_str("\x1b]133;A\x07$ \x1b]133;B\x07\r\n")
+    }
+    t.feed_str("\x1b]133;A\x07$ \x1b]133;B\x07clear\x1b]133;C\x07")
+    // Seven prompts in four rows, so three are in the scrollback.
+    t.feed_str("\x1b[H\x1b[2J")
+    let prompts: u64 = 0u64
+    let outputs: u64 = 0u64
+    for i in 0u64..t.prompt_marks_len() {
+        let .Some(mark) = t.prompt_mark_at(i) else { assert false; return }
+        match mark.phase {
+            .Prompt => { assert mark.abs_row < 3u64; prompts += 1u64 },
+            .Input => assert mark.abs_row < 3u64,
+            .Output { .. } => outputs += 1u64,
+        }
+    }
+    assert prompts == 3u64
+    assert outputs == 1u64
+    // What `clear` in PowerShell sends, then the new prompt.
+    t.feed_str("\x1b[H\x1b[2J\x1b[3J\x1b]133;D;0\x07\x1b]133;A\x07$ ")
+    let left: u64 = 0u64
+    for i in 0u64..t.prompt_marks_len() {
+        if t.prompt_mark_at(i) is .Some(mark) && mark.phase is .Prompt { left += 1u64 }
+    }
+    assert left == 1u64
+}

@@ -506,6 +506,26 @@ pub fn PromptMarks.evict_before(mut m: PromptMarks, evicted_rows: u64) {
     }
 }
 
+/// Drop prompt and input marks in rows `[from_abs, to_abs)`, whose text was erased. Output marks
+/// stay, because a running command may clear the screen and still needs the start of its output.
+pub fn PromptMarks.erase_prompts(mut m: PromptMarks, from_abs: u64, to_abs: u64) {
+    let write: u64 = 0u64
+    let i: u64 = 0u64
+    while i < m.count {
+        let from: u64 = mk_phys(m, i)
+        let e: PromptMark = m.entries[from]
+        if e.abs_row < from_abs || e.abs_row >= to_abs || (e.phase is .Output { .. }) {
+            let to: u64 = mk_phys(m, write)
+            m.entries[to] = e
+            m.seqs[to] = m.seqs[from]
+            m.exit_codes[to] = m.exit_codes[from]
+            write += 1u64
+        }
+        i += 1u64
+    }
+    m.count = write
+}
+
 /// Shift trailing marks with `abs_row >= from_abs` down by `n` rows in place (zero allocation),
 /// refreshing each shifted mark's `row_id` from `pages` and truncating any suffix that would
 /// reach or exceed `pages.total_rows`. Preserves `(abs_row, col, seq)` ordering and exits in O(1)
