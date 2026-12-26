@@ -1970,3 +1970,24 @@ test "color0_bg_default skips painting color 0 backgrounds while keeping color 0
     assert sh3.core.fb.quads.len() == skip_quads + 1u64
     w3.close()
 }
+
+test "PaneLook changes bold and faint text, and end padding takes room from the grid" {
+    let palette: vt.Palette = PaneState.new(2u64, 4u64, .Dark).snap_palette
+    let fg: Srgb = Srgb { r: 200u8, g: 200u8, b: 200u8 }
+    let bg: Srgb = Srgb { r: 0u8, g: 0u8, b: 0u8 }
+    let gold: Srgb = Srgb { r: 250u8, g: 200u8, b: 50u8 }
+    let plain: PaneLook = PaneLook {}
+    let look: PaneLook = PaneLook { bold_color: .Some(gold), bold_is_bright: true, faint_alpha: 0.5 }
+    let bold: vt.Style = vt.Style { attrs: vt.ATTR_BOLD, ..vt.Style.default() }
+    let red: vt.Style = vt.Style { fg: vt.PackedColor.indexed(1u8), ..bold }
+    let faint: vt.Style = vt.Style { attrs: vt.ATTR_DIM, ..vt.Style.default() }
+    assert rn_resolve_run_colors(palette, 1.0, plain, false, bold, fg, bg).0 == fg
+    assert rn_resolve_run_colors(palette, 1.0, look, false, bold, fg, bg).0 == gold
+    assert rn_resolve_run_colors(palette, 1.0, plain, false, red, fg, bg).0 == rn_rgb_to_srgb(palette.get(.Palette(1u8)))
+    assert rn_resolve_run_colors(palette, 1.0, look, false, red, fg, bg).0 == rn_rgb_to_srgb(palette.get(.Palette(9u8)))
+    assert rn_resolve_run_colors(palette, 1.0, plain, false, faint, fg, bg).0 == srgb_dim_toward(fg, bg)
+    assert rn_resolve_run_colors(palette, 1.0, look, false, faint, fg, bg).0.r == 100u8
+
+    let m: CellMetrics = CellMetrics { cell_w: 10.0, cell_h: 20.0, ascent: 15.0, descent: 5.0, pad_x: 5.0, pad_y: 5.0, pad_end_x: 20.0 }
+    assert m.grid_for(130.0, 110.0) == vt.GridSize.new(5u64, 10u64)
+}

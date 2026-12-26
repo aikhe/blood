@@ -43,6 +43,10 @@ pub struct CellMetrics {
     pad_x: f32,
     pad_y: f32,
     scale_factor: f32 = 1.0,
+    /// How much wider the padding on the right is than `pad_x`. Negative when narrower.
+    pad_end_x: f32 = 0.0,
+    /// How much taller the padding below is than `pad_y`. Negative when shorter.
+    pad_end_y: f32 = 0.0,
 }
 
 /// Default monospace cell metrics used before a native window supplies font measurements.
@@ -103,8 +107,8 @@ priv fn in_clamp_index(pos: f32, pad: f32, cell: f32, limit: u64) -> u64 {
 pub fn CellMetrics.grid_for(metrics: CellMetrics, view_w: f32, view_h: f32) -> vt.GridSize {
     let pad_x: f32 = in_clamp_nonneg(metrics.pad_x)
     let pad_y: f32 = in_clamp_nonneg(metrics.pad_y)
-    let usable_w: f32 = in_clamp_nonneg(view_w) - pad_x * 2.0
-    let usable_h: f32 = in_clamp_nonneg(view_h) - pad_y * 2.0
+    let usable_w: f32 = in_clamp_nonneg(view_w) - pad_x * 2.0 - metrics.pad_end_x
+    let usable_h: f32 = in_clamp_nonneg(view_h) - pad_y * 2.0 - metrics.pad_end_y
     let cols: u64 = in_dim_count(usable_w, metrics.cell_w)
     let rows: u64 = in_dim_count(usable_h, metrics.cell_h)
     vt.GridSize.new(rows, cols)
