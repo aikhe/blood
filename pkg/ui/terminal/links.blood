@@ -308,7 +308,7 @@ priv fn fit_preview_url(move clean: str, max_cells: u64, method: ui.tokens.Width
 /// Formats a hovered link target for the single-line corner preview pill. Fits the full sanitized
 /// text (OSC 8 payloads are already capped by `vt.MAX_OSC_BYTES`) so URLs preserve their host and
 /// real trailing filename.
-priv fn format_link_preview(target: LinkTarget, max_cells: u64, method: ui.tokens.WidthMethod) -> str {
+pub fn format_link_preview(target: LinkTarget, max_cells: u64, method: ui.tokens.WidthMethod) -> str {
     if max_cells == 0 {
         return ""
     }

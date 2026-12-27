@@ -306,6 +306,18 @@ test "view_pane attaches accessibility descriptions for root, find bar, and Safe
     w3.close()
 }
 
+test "view_pane leaves its popups to the app when popups is off" {
+    let s: PaneState = PaneState.new(6u64, 40u64, .Dark)
+    s.look = PaneLook { popups: false }
+    s.set_find_query("m")
+    let w: ui.Scene<u8> = ui.Scene.open<u8>(256u64, 500.0, 200.0)
+    w.prefer(.Instant)
+    let sh: ui.Window = ui.Window.headless(.Dark)
+    let _ = w.step_with(RntApp { pane: move s }, mut sh, ui.OutlineText { advance: 8.4 }, rnt_app_draw)
+    assert w.a11y.node(ui.key("term_root").child("term_find_wrap").child("term_find_pill")) is .None
+    w.close()
+}
+
 test "view_pane places separated paint_text runs at their column without per-run a11y nodes" {
     let s: PaneState = PaneState.new(4u64, 24u64, .Dark)
     rnt_feed(mut s, "ab\x1b[1;11H\x1b[1mcd\x1b[0m")

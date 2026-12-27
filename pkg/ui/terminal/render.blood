@@ -3014,7 +3014,7 @@ pub fn view_pane<Msg>(state: PaneState, mut v: ui.View<Msg>) {
 
         emit_prompt_gutter_marks(mut v, state, rows, pad_x, pad_y, ch)
 
-        let link_preview: Option<(str, ui.Justify)> = if state.overlay is .SafePaste(_) {
+        let link_preview: Option<(str, ui.Justify)> = if !state.look.popups || (state.overlay is .SafePaste(_)) {
             .None
         } else if state.hover is .Some(hover) {
             let max_cells = link_preview_max_cells(grid_w, cw, font_size_pt)
@@ -3036,7 +3036,8 @@ pub fn view_pane<Msg>(state: PaneState, mut v: ui.View<Msg>) {
         if has_kitty_draws {
             // Demote foreground Kitty images out of the overlay pass while Find, SafePaste, the
             // hovered-link preview, or the unfocused-pane dim veil is active so they stay beneath them.
-            let allow_fg_overlay: bool = (state.overlay is .None) && (link_preview is .None) && dim_alpha == 0.0
+            let has_own_preview: bool = !state.look.popups && (state.hover is .Some(_))
+            let allow_fg_overlay: bool = (state.overlay is .None) && (link_preview is .None) && !has_own_preview && dim_alpha == 0.0
             rn_emit_kitty_layer(mut v, state, "term_kitty_fg", true, allow_fg_overlay, pad_x, pad_y, grid_w, grid_h)
         }
 
@@ -3061,10 +3062,10 @@ pub fn view_pane<Msg>(state: PaneState, mut v: ui.View<Msg>) {
         let pane_height = rn_safe_pos(state.view_h_pt, grid_h + pad_y * 2.0 + state.metrics.pad_end_y)
         match state.overlay {
             .None => {}
-            .Find(find_bar) => {
+            .Find(find_bar) => if state.look.popups {
                 emit_find_pill(mut v, state, find_bar, pane_width)
             }
-            .SafePaste(prompt) => {
+            .SafePaste(prompt) => if state.look.popups {
                 emit_safe_paste(mut v, state, prompt, pane_width, pane_height)
             }
         }

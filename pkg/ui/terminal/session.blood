@@ -129,6 +129,8 @@ pub struct PaneLook {
     pub scrollbar_color: Option<Srgb> = .None,
     /// Color that `dim_alpha` fades the pane toward. The background when unset.
     pub dim_color: Option<Srgb> = .None,
+    /// Draws the find bar, link preview and paste question. Off when the app draws its own from the pane's state.
+    pub popups: bool = true,
 }
 
 /// Visibility phase of the overlay scrollbar when not actively dragged. Active thumb dragging lives
