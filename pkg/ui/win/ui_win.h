@@ -161,6 +161,7 @@ void           ui_text_set_cleartype(UiText *t, bool enabled);
 // Returns the RGBA8 companion atlas, or NULL (0 bytes allocated) until ClearType is enabled and
 // at least one non-icon ClearType glyph has been rasterized.
 const uint8_t *ui_text_atlas_rgba(const UiText *t);
+uint32_t       ui_text_atlas_rgba_rows(const UiText *t);
 bool           ui_text_take_dirty_rgba(UiText *t, uint32_t *y0, uint32_t *y1);
 void           ui_text_mark_dirty_rgba_range(UiText *t, uint32_t y0, uint32_t y1);
 // Optional caller-owned bitset (1 bit per emitted GlyphInst index) written by ui_text_shape* to

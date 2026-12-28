@@ -158,7 +158,8 @@ struct UiText {
     GlyphEntry             glyphs[GLYPH_CAP];
     uint8_t               *atlas;       // Committed down to the last used row
     size_t                 atlas_bytes;
-    uint8_t               *atlas_rgba;  // Lazily allocated UI_ATLAS_DIM^2 * 4 ClearType 3x1 atlas
+    uint8_t               *atlas_rgba;  // Lazily reserved UI_ATLAS_DIM^2 * 4 ClearType 3x1 atlas (committed on demand)
+    size_t                 atlas_rgba_bytes;
     uint8_t               *scratch;     // GLYPH_MAX_PX * GLYPH_MAX_PX
     uint8_t               *scratch_rgb; // Lazily allocated GLYPH_MAX_PX * GLYPH_MAX_PX * 3
     uint32_t               shelf_x, shelf_y, shelf_h;
@@ -186,17 +187,33 @@ struct UiText {
     uint32_t                        *sh_glyph_cl;
     uint32_t                         sh_glyph_cap;
 
-    // Bounded <= 4 MB shaped-glyph + width cache (glyph/text arenas grow lazily).
+    // Bounded <= 4 MB shaped-glyph + width cache (glyph/text arenas reserved and committed on demand).
     ShapeCacheEntry       *sc_entries;
     ShapedGlyph           *sc_glyphs;
     uint8_t               *sc_text;
-    uint32_t               sc_glyph_cap;
-    uint32_t               sc_text_cap;
+    size_t                 sc_glyph_bytes;
+    size_t                 sc_text_bytes;
     uint32_t               sc_glyph_used;
     uint32_t               sc_text_used;
     uint64_t               shape_cache_hits;
     uint64_t               shape_cache_misses;
 };
+
+static void *reserve_pages(size_t bytes) {
+    return VirtualAlloc(NULL, bytes, MEM_RESERVE, PAGE_READWRITE);
+}
+
+static bool commit_pages(void *base, size_t *have, size_t need) {
+    if (need <= *have) return true;
+    need = (need + 0xFFFFu) & ~(size_t)0xFFFFu;
+    if (!VirtualAlloc(base, need, MEM_COMMIT, PAGE_READWRITE)) return false;
+    *have = need;
+    return true;
+}
+
+static void free_pages(void *base) {
+    if (base) (void)VirtualFree(base, 0u, MEM_RELEASE);
+}
 
 static DWRITE_FONT_WEIGHT map_weight(uint32_t w) {
     switch (w) {
@@ -320,20 +337,16 @@ static bool ensure_shaped_cap(UiText *t, uint32_t need) {
 
 static bool ensure_shape_cache_cap(UiText *t, uint32_t need_glyphs, uint32_t need_text) {
     if (!t || need_glyphs > SHAPE_CACHE_GLYPH_CAP || need_text > SHAPE_CACHE_TEXT_CAP) return false;
-    if (need_glyphs > t->sc_glyph_cap) {
-        uint32_t cap = grow_cap_u32(t->sc_glyph_cap, SHAPE_CACHE_GLYPH_INIT, need_glyphs, SHAPE_CACHE_GLYPH_CAP);
-        ShapedGlyph *buf = realloc(t->sc_glyphs, (size_t)cap * sizeof(ShapedGlyph));
-        if (!buf) return false;
-        t->sc_glyphs = buf;
-        t->sc_glyph_cap = cap;
+    if (!t->sc_glyphs) {
+        t->sc_glyphs = reserve_pages((size_t)SHAPE_CACHE_GLYPH_CAP * sizeof(ShapedGlyph));
+        if (!t->sc_glyphs) return false;
     }
-    if (need_text > t->sc_text_cap) {
-        uint32_t cap = grow_cap_u32(t->sc_text_cap, SHAPE_CACHE_TEXT_INIT, need_text, SHAPE_CACHE_TEXT_CAP);
-        uint8_t *buf = realloc(t->sc_text, (size_t)cap);
-        if (!buf) return false;
-        t->sc_text = buf;
-        t->sc_text_cap = cap;
+    if (!t->sc_text) {
+        t->sc_text = reserve_pages(SHAPE_CACHE_TEXT_CAP);
+        if (!t->sc_text) return false;
     }
+    if (!commit_pages(t->sc_glyphs, &t->sc_glyph_bytes, (size_t)need_glyphs * sizeof(ShapedGlyph))) return false;
+    if (!commit_pages(t->sc_text, &t->sc_text_bytes, (size_t)need_text)) return false;
     return true;
 }
 
@@ -482,22 +495,6 @@ static uint16_t intern_face(UiText *t, IDWriteFontFace *face, DWRITE_FONT_METRIC
     return id;
 }
 
-static void *reserve_pages(size_t bytes) {
-    return VirtualAlloc(NULL, bytes, MEM_RESERVE, PAGE_READWRITE);
-}
-
-static bool commit_pages(void *base, size_t *have, size_t need) {
-    if (need <= *have) return true;
-    need = (need + 0xFFFFu) & ~(size_t)0xFFFFu;
-    if (!VirtualAlloc(base, need, MEM_COMMIT, PAGE_READWRITE)) return false;
-    *have = need;
-    return true;
-}
-
-static void free_pages(void *base) {
-    if (base) (void)VirtualFree(base, 0u, MEM_RELEASE);
-}
-
 static void forget_glyphs(UiText *t) {
     t->atlas_epoch++;
     clear_shape_cache(t);
@@ -505,13 +502,11 @@ static void forget_glyphs(UiText *t) {
     (void)VirtualFree(t->atlas, 0u, MEM_DECOMMIT);
     t->atlas_bytes = 0u;
     if (t->atlas_rgba) {
-        memset(t->atlas_rgba, 0, (size_t)UI_ATLAS_DIM * UI_ATLAS_DIM * 4u);
-        t->ct_dirty_y0 = 0u;
-        t->ct_dirty_y1 = UI_ATLAS_DIM;
-    } else {
-        t->ct_dirty_y0 = UI_ATLAS_DIM;
-        t->ct_dirty_y1 = 0u;
+        (void)VirtualFree(t->atlas_rgba, 0u, MEM_DECOMMIT);
+        t->atlas_rgba_bytes = 0u;
     }
+    t->ct_dirty_y0 = UI_ATLAS_DIM;
+    t->ct_dirty_y1 = 0u;
     t->shelf_x = 1u;
     t->shelf_y = 1u;
     t->shelf_h = 0u;
@@ -1064,8 +1059,8 @@ void ui_text_destroy(UiText *t) {
     DW_RELEASE(t->analyzer);
     DW_RELEASE(t->sys_col);
     DW_RELEASE(t->factory);
-    free(t->sc_text);
-    free(t->sc_glyphs);
+    free_pages(t->sc_text);
+    free_pages(t->sc_glyphs);
     free(t->sc_entries);
     free(t->sh_glyph_cl);
     free(t->sh_offs);
@@ -1078,7 +1073,7 @@ void ui_text_destroy(UiText *t) {
     free(t->shaped);
     free(t->scratch_rgb);
     free(t->scratch);
-    free(t->atlas_rgba);
+    free_pages(t->atlas_rgba);
     free_pages(t->atlas);
     free(t);
 }
@@ -1275,10 +1270,10 @@ static bool ensure_ct_atlas(UiText *t) {
     if (t->atlas_rgba && t->scratch_rgb) return true;
     size_t atlas_bytes = (size_t)UI_ATLAS_DIM * UI_ATLAS_DIM * 4u;
     size_t scratch_bytes = (size_t)GLYPH_MAX_PX * GLYPH_MAX_PX * 3u;
-    uint8_t *rgba = t->atlas_rgba ? t->atlas_rgba : calloc(atlas_bytes, 1u);
+    uint8_t *rgba = t->atlas_rgba ? t->atlas_rgba : reserve_pages(atlas_bytes);
     uint8_t *scr = t->scratch_rgb ? t->scratch_rgb : malloc(scratch_bytes);
     if (!rgba || !scr) {
-        if (!t->atlas_rgba) free(rgba);
+        if (!t->atlas_rgba) free_pages(rgba);
         if (!t->scratch_rgb) free(scr);
         return false;
     }
@@ -1286,25 +1281,28 @@ static bool ensure_ct_atlas(UiText *t) {
     t->atlas_rgba = rgba;
     t->scratch_rgb = scr;
     if (fresh) {
+        t->atlas_rgba_bytes = 0u;
         // Backfill any already-cached grayscale-only (icon/PUA) rows as neutral R == G == B.
         if (t->shelf_x > 1u || t->shelf_y > 1u || t->shelf_h > 0u) {
             uint32_t used_y = t->shelf_y + t->shelf_h;
             uint32_t committed_y = ui_text_atlas_rows(t);
             if (used_y > committed_y) used_y = committed_y;
             if (used_y > UI_ATLAS_DIM) used_y = UI_ATLAS_DIM;
-            size_t npx = (size_t)used_y * UI_ATLAS_DIM;
-            for (size_t i = 0u; i < npx; i++) {
-                uint8_t v = t->atlas[i];
-                if (v != 0u) {
-                    rgba[i * 4u + 0u] = v;
-                    rgba[i * 4u + 1u] = v;
-                    rgba[i * 4u + 2u] = v;
-                    rgba[i * 4u + 3u] = 255u;
+            if (used_y > 0u && commit_pages(t->atlas_rgba, &t->atlas_rgba_bytes, (size_t)used_y * UI_ATLAS_DIM * 4u)) {
+                size_t npx = (size_t)used_y * UI_ATLAS_DIM;
+                for (size_t i = 0u; i < npx; i++) {
+                    uint8_t v = t->atlas[i];
+                    if (v != 0u) {
+                        rgba[i * 4u + 0u] = v;
+                        rgba[i * 4u + 1u] = v;
+                        rgba[i * 4u + 2u] = v;
+                        rgba[i * 4u + 3u] = 255u;
+                    }
                 }
+                t->ct_dirty_y0 = 0u;
+                t->ct_dirty_y1 = used_y;
             }
         }
-        t->ct_dirty_y0 = 0u;
-        t->ct_dirty_y1 = UI_ATLAS_DIM;
     }
     return true;
 }
@@ -1462,7 +1460,7 @@ static const GlyphEntry *raster_glyph(
             memcpy(dst_g + dx_g, t->scratch + (size_t)(r - dy_g) * gw, gw);
         }
     }
-    if (t->atlas_rgba) {
+    if (t->atlas_rgba && commit_pages(t->atlas_rgba, &t->atlas_rgba_bytes, (size_t)(ay + uh + 1u) * UI_ATLAS_DIM * 4u)) {
         for (uint32_t r = 0u; r < uh; r++) {
             uint8_t *dst_c = t->atlas_rgba + ((size_t)(ay + r) * UI_ATLAS_DIM + ax) * 4u;
             memset(dst_c, 0, (size_t)uw * 4u);
@@ -2242,7 +2240,7 @@ void ui_text_mark_all_dirty(UiText *t) {
     t->dirty_y1 = ui_text_atlas_rows(t);
     if (t->atlas_rgba) {
         t->ct_dirty_y0 = 0u;
-        t->ct_dirty_y1 = UI_ATLAS_DIM;
+        t->ct_dirty_y1 = ui_text_atlas_rgba_rows(t);
     }
 }
 
@@ -2257,8 +2255,9 @@ void ui_text_set_cleartype(UiText *t, bool enabled) {
     if (!t || t->cleartype == enabled) return;
     t->cleartype = enabled;
     if (!enabled) {
-        free(t->atlas_rgba);
+        free_pages(t->atlas_rgba);
         t->atlas_rgba = NULL;
+        t->atlas_rgba_bytes = 0u;
         free(t->scratch_rgb);
         t->scratch_rgb = NULL;
         t->ct_dirty_y0 = UI_ATLAS_DIM;
@@ -2275,12 +2274,20 @@ const uint8_t *ui_text_atlas_rgba(const UiText *t) {
     return t ? t->atlas_rgba : NULL;
 }
 
+uint32_t ui_text_atlas_rgba_rows(const UiText *t) {
+    return t ? (uint32_t)(t->atlas_rgba_bytes / ((size_t)UI_ATLAS_DIM * 4u)) : 0u;
+}
+
 bool ui_text_take_dirty_rgba(UiText *t, uint32_t *y0, uint32_t *y1) {
     if (!t || !t->atlas_rgba || t->ct_dirty_y1 <= t->ct_dirty_y0) return false;
-    *y0 = t->ct_dirty_y0;
-    *y1 = t->ct_dirty_y1 > UI_ATLAS_DIM ? UI_ATLAS_DIM : t->ct_dirty_y1;
+    uint32_t rows = ui_text_atlas_rgba_rows(t);
+    uint32_t a = t->ct_dirty_y0;
+    uint32_t b = t->ct_dirty_y1 > rows ? rows : t->ct_dirty_y1;
     t->ct_dirty_y0 = UI_ATLAS_DIM;
     t->ct_dirty_y1 = 0u;
+    if (b <= a) return false;
+    *y0 = a;
+    *y1 = b;
     return true;
 }
 

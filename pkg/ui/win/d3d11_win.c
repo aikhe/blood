@@ -81,10 +81,12 @@ typedef struct UiWinShared {
     UiPipe                   vibrancy_ps;
     UiPipe                   tri_ps;
     UiPipe                   glyph_ps;
+    UiPipe                   glyph_ct_ps;
     UiPipe                   stroke_ps;
     UiPipe                   image_ps;
     ID3D11BlendState        *blend_over;
     ID3D11BlendState        *blend_punch;
+    ID3D11BlendState        *blend_ct;
     ID3D11RasterizerState   *raster;
     ID3D11DepthStencilState *depth_off;
     ID3D11SamplerState      *samplers[2]; // s0 nearest for atlas texels, s1 bilinear for images
@@ -99,6 +101,61 @@ static SRWLOCK      g_dev_lock = SRWLOCK_INIT;
 static UiWinShared *g_current[2] = { NULL, NULL }; // [0] = default (min-power HW -> WARP), [1] = forced WARP
 static uint64_t     g_next_gen[2] = { 1uLL, 1uLL };
 
+#ifndef FE_FONTSMOOTHINGCLEARTYPE
+#define FE_FONTSMOOTHINGCLEARTYPE      0x0002u
+#endif
+#ifndef FE_FONTSMOOTHINGORIENTATIONBGR
+#define FE_FONTSMOOTHINGORIENTATIONBGR 0x0000u
+#endif
+#ifndef FE_FONTSMOOTHINGORIENTATIONRGB
+#define FE_FONTSMOOTHINGORIENTATIONRGB 0x0001u
+#endif
+
+typedef struct UiClearTypeCfg {
+    bool     bgr;
+    uint32_t contrast; // 1000..2200 (gamma = contrast * 0.001f; default 1400)
+    int      env_mode; // -1 = unset (grayscale default on D3D11), 0 = off, 1 = opt-in ClearType 3x1
+} UiClearTypeCfg;
+
+static SRWLOCK        g_ct_lock = SRWLOCK_INIT;
+static UiClearTypeCfg g_ct_cfg = { .contrast = 1400u, .env_mode = -1 };
+
+static uint32_t clamp_ct_contrast(uint32_t fsc) {
+    if (fsc == 0u) return 1400u;
+    if (fsc < 1000u) return 1000u;
+    if (fsc > 2200u) return 2200u;
+    return fsc;
+}
+
+void ui_gpu_refresh_cleartype(void) {
+    UINT fsc = 1400u;
+    UINT fso = FE_FONTSMOOTHINGORIENTATIONRGB;
+    if (!SystemParametersInfoW(SPI_GETFONTSMOOTHINGCONTRAST, 0u, &fsc, 0u)) fsc = 1400u;
+    if (!SystemParametersInfoW(SPI_GETFONTSMOOTHINGORIENTATION, 0u, &fso, 0u)) {
+        fso = FE_FONTSMOOTHINGORIENTATIONRGB;
+    }
+    char buf[8];
+    DWORD en = GetEnvironmentVariableA("BLOOD_UI_CLEARTYPE", buf, (DWORD)sizeof(buf));
+    int env_mode = -1;
+    if (en == 1u && buf[0] == '0') env_mode = 0;
+    else if (en == 1u && buf[0] == '1') env_mode = 1;
+
+    AcquireSRWLockExclusive(&g_ct_lock);
+    g_ct_cfg.bgr = (fso == FE_FONTSMOOTHINGORIENTATIONBGR);
+    g_ct_cfg.contrast = clamp_ct_contrast((uint32_t)fsc);
+    g_ct_cfg.env_mode = env_mode;
+    ReleaseSRWLockExclusive(&g_ct_lock);
+}
+
+static void ct_read_cfg(bool *out_opt_in, uint32_t *out_params) {
+    AcquireSRWLockShared(&g_ct_lock);
+    bool opt_in = (g_ct_cfg.env_mode == 1);
+    uint32_t params = (g_ct_cfg.contrast & 0xFFFFu) | (g_ct_cfg.bgr ? 0x10000u : 0u);
+    ReleaseSRWLockShared(&g_ct_lock);
+    *out_opt_in = opt_in;
+    *out_params = params;
+}
+
 static void pipe_release(UiPipe *p) {
     COM_RELEASE(p->vs);
     COM_RELEASE(p->ps);
@@ -109,10 +166,12 @@ static void shared_destroy(UiWinShared *s) {
     for (uint32_t i = 0u; i < 2u; i++) COM_RELEASE(s->samplers[i]);
     COM_RELEASE(s->depth_off);
     COM_RELEASE(s->raster);
+    COM_RELEASE(s->blend_ct);
     COM_RELEASE(s->blend_punch);
     COM_RELEASE(s->blend_over);
     pipe_release(&s->image_ps);
     pipe_release(&s->stroke_ps);
+    pipe_release(&s->glyph_ct_ps);
     pipe_release(&s->glyph_ps);
     pipe_release(&s->tri_ps);
     pipe_release(&s->vibrancy_ps);
@@ -156,16 +215,35 @@ static ID3D11BlendState *make_blend(ID3D11Device *dev, D3D11_BLEND src) {
     return SUCCEEDED(ID3D11Device_CreateBlendState(dev, &d, &b)) ? b : NULL;
 }
 
+static ID3D11BlendState *make_ct_blend(ID3D11Device *dev) {
+    D3D11_BLEND_DESC d;
+    memset(&d, 0, sizeof(d));
+    d.RenderTarget[0] = (D3D11_RENDER_TARGET_BLEND_DESC){
+        .BlendEnable = TRUE,
+        .SrcBlend = D3D11_BLEND_ONE,
+        .DestBlend = D3D11_BLEND_INV_SRC1_COLOR,
+        .BlendOp = D3D11_BLEND_OP_ADD,
+        .SrcBlendAlpha = D3D11_BLEND_ZERO,
+        .DestBlendAlpha = D3D11_BLEND_ONE,
+        .BlendOpAlpha = D3D11_BLEND_OP_ADD,
+        .RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL,
+    };
+    ID3D11BlendState *b = NULL;
+    return SUCCEEDED(ID3D11Device_CreateBlendState(dev, &d, &b)) ? b : NULL;
+}
+
 static bool shared_create_pipelines(UiWinShared *s) {
     ID3D11Device *dev = s->device;
 #define PIPE(name, vs, ps) make_pipe(dev, ui_dxbc_##vs, sizeof(ui_dxbc_##vs), ui_dxbc_##ps, sizeof(ui_dxbc_##ps), &s->name)
     if (!PIPE(quad_ps, quad_vs, quad_fs) || !PIPE(vibrancy_ps, quad_vs, vibrancy_fs) || !PIPE(tri_ps, tri_vs, tri_fs)
-        || !PIPE(glyph_ps, glyph_vs, glyph_fs) || !PIPE(stroke_ps, stroke_vs, stroke_fs) || !PIPE(image_ps, image_vs, image_fs)) {
+        || !PIPE(glyph_ps, glyph_vs, glyph_fs) || !PIPE(glyph_ct_ps, glyph_ct_vs, glyph_ct_fs)
+        || !PIPE(stroke_ps, stroke_vs, stroke_fs) || !PIPE(image_ps, image_vs, image_fs)) {
         return false;
     }
 #undef PIPE
     s->blend_over = make_blend(dev, D3D11_BLEND_ONE);
     s->blend_punch = make_blend(dev, D3D11_BLEND_ZERO);
+    s->blend_ct = make_ct_blend(dev);
     D3D11_RASTERIZER_DESC rd;
     memset(&rd, 0, sizeof(rd));
     rd.FillMode = D3D11_FILL_SOLID;
@@ -188,7 +266,7 @@ static bool shared_create_pipelines(UiWinShared *s) {
         sd.MaxLOD = D3D11_FLOAT32_MAX;
         (void)ID3D11Device_CreateSamplerState(dev, &sd, &s->samplers[i]);
     }
-    return s->blend_over && s->blend_punch && s->raster && s->depth_off && s->samplers[0] && s->samplers[1];
+    return s->blend_over && s->blend_punch && s->blend_ct && s->raster && s->depth_off && s->samplers[0] && s->samplers[1];
 }
 
 static bool env_is_one(const char *name) {
@@ -405,6 +483,8 @@ typedef struct UiGlyphBand {
 // Metadata for the last staged frame so idle device recovery and unocclusion can redraw it.
 typedef struct UiSavedFrame {
     bool        valid;
+    bool        ct_ready;
+    uint32_t    ct_params;
     uint32_t    qn, base_q, ov_q;
     uint32_t    tn, base_t, ov_t;
     uint32_t    in_n, base_i, ov_i;
@@ -455,6 +535,9 @@ struct UiGpu {
     ID3D11Texture2D            *atlas_tex;
     ID3D11ShaderResourceView   *atlas_srv; // t6
     uint32_t                    atlas_rows;
+    ID3D11Texture2D            *atlas_ct_tex;
+    ID3D11ShaderResourceView   *atlas_ct_srv; // t8 (lazy: NULL when ClearType is off)
+    uint32_t                    atlas_ct_rows;
     ID3D11Fence                *fence;
     uint64_t                    fence_next;
 
@@ -479,6 +562,8 @@ struct UiGpu {
     QuadInst                   *quads;
     TriInst                    *tris;
     GlyphInst                  *glyphs;
+    uint32_t                   *glyph_ct_bits; // Lazy bitset (NULL when ClearType is off)
+    uint32_t                    glyph_ct_words;
     ClipRect                   *clips;
     StrokeInst                 *strokes;
     ImageInst                  *imgs;
@@ -804,6 +889,9 @@ static void restore_tex_slots(UiGpu *g, TexSlot *slots, uint32_t n) {
 static void release_gpu_objects(UiGpu *g) {
     for (uint32_t i = 0u; i < MAX_IMAGES; i++) COM_RELEASE(g->images[i].srv);
     for (uint32_t i = 0u; i < UI_MAX_EXTERNAL; i++) COM_RELEASE(g->externals[i].srv);
+    COM_RELEASE(g->atlas_ct_srv);
+    COM_RELEASE(g->atlas_ct_tex);
+    g->atlas_ct_rows = 0u;
     COM_RELEASE(g->atlas_srv);
     COM_RELEASE(g->atlas_tex);
     g->atlas_rows = 0u;
@@ -858,6 +946,50 @@ static void upload_atlas_rows(UiGpu *g, uint32_t y0, uint32_t y1) {
     COM_RELEASE(tmp);
 }
 
+static bool fit_atlas_ct(UiGpu *g) {
+    uint32_t need = ui_text_atlas_rgba_rows(g->text);
+    if (need == 0u) return true;
+    if (g->atlas_ct_srv && need <= g->atlas_ct_rows) return true;
+    uint32_t rows = g->atlas_ct_rows > 0u ? g->atlas_ct_rows : ATLAS_MIN_ROWS;
+    while (rows < need) rows *= 2u;
+    if (rows > UI_ATLAS_DIM) rows = UI_ATLAS_DIM;
+    ID3D11Device *dev = g->shared->device;
+    ID3D11ShaderResourceView *srv = NULL;
+    ID3D11Texture2D *tex = create_tex2d(dev, UI_ATLAS_DIM, rows, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, NULL);
+    if (tex) (void)ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)tex, NULL, &srv);
+    if (!srv) {
+        COM_RELEASE(tex);
+        return false;
+    }
+    COM_RELEASE(g->atlas_ct_srv);
+    COM_RELEASE(g->atlas_ct_tex);
+    g->atlas_ct_tex = tex;
+    g->atlas_ct_srv = srv;
+    g->atlas_ct_rows = rows;
+    ui_text_mark_dirty_rgba_range(g->text, 0u, need);
+    return true;
+}
+
+static void upload_atlas_ct_rows(UiGpu *g, uint32_t y0, uint32_t y1) {
+    if (!g->atlas_ct_tex || !ui_text_atlas_rgba(g->text)) return;
+    ID3D11DeviceContext1 *ctx = g->shared->ctx;
+    ID3D11Resource *atlas = (ID3D11Resource *)g->atlas_ct_tex;
+    const uint32_t row_bytes = UI_ATLAS_DIM * 4u;
+    const uint8_t *src = ui_text_atlas_rgba(g->text) + (size_t)y0 * row_bytes;
+    ID3D11Texture2D *tmp = create_tex2d(g->shared->device, UI_ATLAS_DIM, y1 - y0, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_STAGING, 0u, NULL);
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (tmp && SUCCEEDED(ID3D11DeviceContext1_Map(ctx, (ID3D11Resource *)tmp, 0u, D3D11_MAP_WRITE, 0u, &m))) {
+        for (uint32_t y = 0u; y < y1 - y0; y++)
+            memcpy((uint8_t *)m.pData + (size_t)y * m.RowPitch, src + (size_t)y * row_bytes, row_bytes);
+        ID3D11DeviceContext1_Unmap(ctx, (ID3D11Resource *)tmp, 0u);
+        ID3D11DeviceContext1_CopySubresourceRegion(ctx, atlas, 0u, 0u, y0, 0u, (ID3D11Resource *)tmp, 0u, NULL);
+    } else {
+        D3D11_BOX box = { 0u, y0, 0u, UI_ATLAS_DIM, y1, 1u };
+        ID3D11DeviceContext1_UpdateSubresource(ctx, atlas, 0u, &box, src, row_bytes, 0u);
+    }
+    COM_RELEASE(tmp);
+}
+
 static bool create_gpu_objects(UiGpu *g) {
     ID3D11Device *dev = g->shared->device;
     g->dev_gen = g->shared->generation;
@@ -874,8 +1006,6 @@ static bool create_gpu_objects(UiGpu *g) {
     restore_tex_slots(g, g->externals, UI_MAX_EXTERNAL);
     return true;
 }
-
-void ui_gpu_refresh_cleartype(void) {}
 
 void ui_gpu_set_theme(UiGpu *g, bool light) {
     if (!g) return;
@@ -904,6 +1034,7 @@ UiGpu *ui_gpu_create(const UiWinSurface *surf, uint32_t width_pt, uint32_t heigh
     UiGpu *g = calloc(1, sizeof(UiGpu));
     if (!g) return NULL;
     if (surf) g->surf = *surf;
+    ui_gpu_refresh_cleartype();
     g->headless = (!surf || surf->kind == UI_WIN_SURFACE_HEADLESS);
     g->width_pt = width_pt > 0u ? width_pt : 1u;
     g->height_pt = height_pt > 0u ? height_pt : 1u;
@@ -934,6 +1065,7 @@ void ui_gpu_destroy(UiGpu *g) {
     free(g->strokes);
     free(g->imgs);
     free(g->clips);
+    free(g->glyph_ct_bits);
     free(g->glyphs);
     free(g->tris);
     free(g->quads);
@@ -1067,13 +1199,53 @@ bool ui_gpu_needs_recovery(UiGpu *g, uint32_t *wait_ms_out) {
 // -----------------------------------------------------------------------------
 // Draw helpers (6 fixed instanced pipelines, DrawInstanced(6, count))
 // -----------------------------------------------------------------------------
-static void draw_range(UiGpu *g, const UiPipe *pipe, uint32_t first, uint32_t count, uint32_t clip_cnt, uint32_t img_flags) {
+static inline bool glyph_ct_get(const uint32_t *bits, uint32_t i) {
+    return bits && (bits[i >> 5u] & (1u << (i & 31u))) != 0u;
+}
+
+static inline void glyph_ct_clear(uint32_t *bits, uint32_t i) {
+    if (bits) bits[i >> 5u] &= ~(1u << (i & 31u));
+}
+
+static void draw_range_pad(UiGpu *g, const UiPipe *pipe, uint32_t first, uint32_t count, uint32_t clip_cnt, uint32_t img_flags, uint32_t pad) {
     ID3D11DeviceContext1 *ctx = g->shared->ctx;
-    uint32_t vals[4] = { first, clip_cnt, img_flags, 0u };
+    uint32_t vals[4] = { first, clip_cnt, img_flags, pad };
     write_cb(ctx, g->draw_cb, vals, sizeof(vals));
     ID3D11DeviceContext1_VSSetShader(ctx, pipe->vs, NULL, 0u);
     ID3D11DeviceContext1_PSSetShader(ctx, pipe->ps, NULL, 0u);
     ID3D11DeviceContext1_DrawInstanced(ctx, 6u, count, 0u, 0u);
+}
+
+static void draw_range(UiGpu *g, const UiPipe *pipe, uint32_t first, uint32_t count, uint32_t clip_cnt, uint32_t img_flags) {
+    draw_range_pad(g, pipe, first, count, clip_cnt, img_flags, 0u);
+}
+
+static void draw_glyphs(UiGpu *g, uint32_t first, uint32_t count, uint32_t clip_cnt, bool use_ct, uint32_t ct_params) {
+    if (count == 0u) return;
+    if (!use_ct || !g->atlas_ct_srv || !g->glyph_ct_bits) {
+        draw_range(g, &g->shared->glyph_ps, first, count, clip_cnt, 0u);
+        return;
+    }
+    ID3D11DeviceContext1 *ctx = g->shared->ctx;
+    uint32_t i = first, end = first + count;
+    bool using_ct_blend = false;
+    while (i < end) {
+        bool is_ct = glyph_ct_get(g->glyph_ct_bits, i);
+        uint32_t j = i + 1u;
+        while (j < end && glyph_ct_get(g->glyph_ct_bits, j) == is_ct) j++;
+        if (is_ct != using_ct_blend) {
+            ID3D11DeviceContext1_OMSetBlendState(ctx, is_ct ? g->shared->blend_ct : g->shared->blend_over, NULL, UINT_MAX);
+            using_ct_blend = is_ct;
+        }
+        draw_range_pad(
+            g, is_ct ? &g->shared->glyph_ct_ps : &g->shared->glyph_ps,
+            i, j - i, clip_cnt, 0u, is_ct ? ct_params : 0u
+        );
+        i = j;
+    }
+    if (using_ct_blend) {
+        ID3D11DeviceContext1_OMSetBlendState(ctx, g->shared->blend_over, NULL, UINT_MAX);
+    }
 }
 
 static void draw_quads(UiGpu *g, uint32_t first, uint32_t count, uint32_t clip_cnt) {
@@ -1214,15 +1386,15 @@ static void draw_layer(
     const UiGlyphBand *ig_bands, uint32_t ig_band_n,
     uint32_t g_first, uint32_t g_count,
     const UiGlyphBand *g_bands, uint32_t g_band_n,
-    uint32_t clip_cnt
+    uint32_t clip_cnt, bool use_ct, uint32_t ct_params
 ) {
     if (max_band == 0u) {
         draw_quads(g, q_first, q_count, clip_cnt);
         draw_simple(g, &g->shared->tri_ps, t_first, t_count, clip_cnt);
         draw_images(g, i_first, i_count, clip_cnt);
         draw_simple(g, &g->shared->stroke_ps, s_first, s_count, clip_cnt);
-        draw_simple(g, &g->shared->glyph_ps, ig_first, ig_count, clip_cnt);
-        draw_simple(g, &g->shared->glyph_ps, g_first, g_count, clip_cnt);
+        draw_glyphs(g, ig_first, ig_count, clip_cnt, false, 0u);
+        draw_glyphs(g, g_first, g_count, clip_cnt, use_ct, ct_params);
         return;
     }
     uint32_t qi = q_first, qe = q_first + q_count;
@@ -1252,11 +1424,11 @@ static void draw_layer(
             si = s_end;
         }
         if (igi < ig_band_n && ig_bands[igi].band == b) {
-            draw_simple(g, &g->shared->glyph_ps, ig_bands[igi].first, ig_bands[igi].count, clip_cnt);
+            draw_glyphs(g, ig_bands[igi].first, ig_bands[igi].count, clip_cnt, false, 0u);
             igi++;
         }
         if (gi < g_band_n && g_bands[gi].band == b) {
-            draw_simple(g, &g->shared->glyph_ps, g_bands[gi].first, g_bands[gi].count, clip_cnt);
+            draw_glyphs(g, g_bands[gi].first, g_bands[gi].count, clip_cnt, use_ct, ct_params);
             gi++;
         }
     }
@@ -1305,6 +1477,7 @@ static bool submit_frame(
     }
 
     const UiSavedFrame *sf = &g->last_frame;
+    if (sf->ct_ready && !fit_atlas_ct(g)) return false;
     ID3D11DeviceContext1 *ctx = g->shared->ctx;
     AcquireSRWLockExclusive(&g->shared->ctx_lock);
     FrameUniforms u = {
@@ -1326,6 +1499,10 @@ static bool submit_frame(
     uint32_t dy0 = 0u, dy1 = 0u;
     if (ui_text_take_dirty(g->text, &dy0, &dy1) && dy1 > dy0) {
         upload_atlas_rows(g, dy0, dy1);
+    }
+    uint32_t cy0 = 0u, cy1 = 0u;
+    if (sf->ct_ready && ui_text_take_dirty_rgba(g->text, &cy0, &cy1) && cy1 > cy0) {
+        upload_atlas_ct_rows(g, cy0, cy1);
     }
 
     // Clear target: opaque theme backing in headless/HWND mode, transparent alpha=0 for DComp.
@@ -1370,6 +1547,10 @@ static bool submit_frame(
     ID3D11DeviceContext1_PSSetConstantBuffers(ctx, 0u, 2u, cbs);
     ID3D11DeviceContext1_VSSetShaderResources(ctx, 0u, 7u, srvs);
     ID3D11DeviceContext1_PSSetShaderResources(ctx, 0u, 7u, srvs);
+    if (sf->ct_ready && g->atlas_ct_srv) {
+        ID3D11DeviceContext1_VSSetShaderResources(ctx, 8u, 1u, &g->atlas_ct_srv);
+        ID3D11DeviceContext1_PSSetShaderResources(ctx, 8u, 1u, &g->atlas_ct_srv);
+    }
     ID3D11DeviceContext1_PSSetSamplers(ctx, 0u, 2u, g->shared->samplers);
 
     // Base layer, then modal overlay layer: quads -> tris -> images -> strokes -> glyphs per band.
@@ -1377,13 +1558,13 @@ static bool submit_frame(
         g, sf->base_max_band, sf->base_mask,
         0u, sf->base_q, 0u, sf->base_t, 0u, sf->base_i, g->strokes, 0u, sf->base_s,
         sf->base_g + sf->ov_g, sf->base_ig, sf->base_ig_bands, sf->base_ig_band_n,
-        0u, sf->base_g, sf->base_g_bands, sf->base_g_band_n, sf->cn
+        0u, sf->base_g, sf->base_g_bands, sf->base_g_band_n, sf->cn, sf->ct_ready, sf->ct_params
     );
     draw_layer(
         g, sf->ov_max_band, sf->ov_mask,
         sf->base_q, sf->ov_q, sf->base_t, sf->ov_t, sf->base_i, sf->ov_i, g->strokes, sf->base_s, sf->ov_s,
         sf->base_g + sf->ov_g + sf->base_ig, sf->ov_ig, sf->ov_ig_bands, sf->ov_ig_band_n,
-        sf->base_g, sf->ov_g, sf->ov_g_bands, sf->ov_g_band_n, sf->cn
+        sf->base_g, sf->ov_g, sf->ov_g_bands, sf->ov_g_band_n, sf->cn, false, 0u
     );
 
     HRESULT phr = S_OK;
@@ -1619,12 +1800,42 @@ uint64_t ui_gpu_render(
     if (ov_r_max > ov_max_band) ov_max_band = ov_r_max;
 
     // 6. Shape DirectWrite text runs into base + overlay glyphs (ascending by band when banded).
+    // ClearType 3x1 on D3D11 is lazy/opt-in via BLOOD_UI_CLEARTYPE=1 so idle RAM stays unchanged when off.
+    bool ct_opt_in = false;
+    uint32_t ct_params = 1400u;
+    ct_read_cfg(&ct_opt_in, &ct_params);
+    bool ct_want = ct_opt_in && !g->surf.is_overlay;
+    if (ct_want) {
+        uint32_t need_words = (g->glyph_cap + 31u) / 32u;
+        if (need_words > g->glyph_ct_words) {
+            uint32_t *nb = realloc(g->glyph_ct_bits, (size_t)need_words * sizeof(uint32_t));
+            if (nb) {
+                g->glyph_ct_bits = nb;
+                g->glyph_ct_words = need_words;
+            } else {
+                ct_want = false;
+            }
+        }
+    } else if (g->glyph_ct_bits) {
+        free(g->glyph_ct_bits);
+        g->glyph_ct_bits = NULL;
+        g->glyph_ct_words = 0u;
+        COM_RELEASE(g->atlas_ct_srv);
+        COM_RELEASE(g->atlas_ct_tex);
+        g->atlas_ct_rows = 0u;
+    }
+    ui_text_set_cleartype(g->text, ct_want);
+    ui_text_set_ct_mask(g->text, ct_want ? g->glyph_ct_bits : NULL, ct_want ? g->glyph_cap : 0u);
+
     // If the glyph atlas fills mid-frame, reset it once and re-shape this whole frame cleanly.
     uint32_t cn = fb_cn;
     uint32_t base_g = 0u, ov_g = 0u, base_ig = 0u, ov_ig = 0u;
     const TextRun *caller_runs = runs ? (runs + ic_prefix) : NULL;
     uint32_t caller_rn = run_count - ic_prefix;
     for (int pass = 0; pass < 2; pass++) {
+        if (ct_want && g->glyph_ct_bits && g->glyph_ct_words > 0u) {
+            memset(g->glyph_ct_bits, 0, (size_t)g->glyph_ct_words * sizeof(uint32_t));
+        }
         cn = fb_cn;
         sf->base_g_band_n = 0u;
         sf->ov_g_band_n = 0u;
@@ -1656,8 +1867,23 @@ uint64_t ui_gpu_render(
         }
         break;
     }
+    ui_text_set_ct_mask(g->text, NULL, 0u);
+    bool ct_ready = false;
+    if (ct_want && g->glyph_ct_bits && ui_text_atlas_rgba(g->text) != NULL) {
+        for (uint32_t i = 0u; i < base_g; i++) {
+            if (!glyph_ct_get(g->glyph_ct_bits, i)) continue;
+            float px = g->glyphs[i].pos[0], py = g->glyphs[i].pos[1];
+            if (!isfinite(px) || !isfinite(py) || px != floorf(px) || py != floorf(py)) {
+                glyph_ct_clear(g->glyph_ct_bits, i);
+            } else {
+                ct_ready = true;
+            }
+        }
+    }
     uint32_t gn = base_g + ov_g + base_ig + ov_ig;
 
+    sf->ct_ready = ct_ready;
+    sf->ct_params = ct_ready ? ct_params : 0u;
     sf->qn = qn; sf->base_q = base_q; sf->ov_q = ov_q;
     sf->tn = tn; sf->base_t = base_t; sf->ov_t = ov_t;
     sf->in_n = in_n; sf->base_i = base_i; sf->ov_i = ov_i;
@@ -1671,7 +1897,10 @@ uint64_t ui_gpu_render(
     // Without the tracker (out of memory or no ClearView) every frame is a full one.
     uint64_t dmg_seed = ui_damage_mix(
         ui_damage_mix(ui_text_atlas_epoch(g->text), g->image_epoch),
-        ((uint64_t)g->width_pt << 32) | (uint64_t)g->height_pt
+        ui_damage_mix(
+            ((uint64_t)g->width_pt << 32) | (uint64_t)g->height_pt,
+            ((uint64_t)(sf->ct_ready ? 1u : 0u) << 32) | (uint64_t)sf->ct_params
+        )
     );
     bool tracked = !use_offscreen && g->shared->can_clear_view && ui_damage_begin(
         &g->damage, g->px_w, g->px_h, g->scale, dmg_seed
