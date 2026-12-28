@@ -6119,10 +6119,12 @@ uint64_t blood_ui_unwatch_fd(uint64_t watch) {
     return 0uLL;
 }
 
-// 47. blood_ui_font_features (unsupported on Windows; returns 0 cleanly)
+// 47. blood_ui_font_features
 uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *features, uint64_t features_len) {
-    (void)host; (void)face; (void)features; (void)features_len;
-    return 0uLL;
+    BORROW_SHELL(s, host);
+    if (!s || !s->gpu || face >= UI_FACE_SLOTS) return 0uLL;
+    if (features_len > 0uLL && !features) return 0uLL;
+    return ui_gpu_set_face_features(s->gpu, (uint32_t)face, features, features_len) ? 1uLL : 0uLL;
 }
 
 // 48. blood_ui_wait

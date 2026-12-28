@@ -121,15 +121,21 @@ priv fn th_dim_channel(c: u8) -> u8 {
 /// Blend `fg` toward `bg` for SGR dim/faint text (62 percent foreground, 38 percent background)
 /// so dim text stays softer on both dark and light grounds.
 pub fn srgb_dim_toward(fg: vt.Rgb, bg: vt.Rgb) -> vt.Rgb {
+    srgb_blend(fg, bg, 0.62)
+}
+
+/// Mix `share` (0 to 1) of `fg` with the rest from `bg`, in sRGB.
+pub fn srgb_blend(fg: vt.Rgb, bg: vt.Rgb, share: f32) -> vt.Rgb {
+    let percent: u32 = (rn_clamp_alpha(share, 1.0, 1.0) * 100.0 + 0.5).to_u32()
     vt.Rgb {
-        r: th_dim_blend(fg.r, bg.r),
-        g: th_dim_blend(fg.g, bg.g),
-        b: th_dim_blend(fg.b, bg.b),
+        r: th_blend(fg.r, bg.r, percent),
+        g: th_blend(fg.g, bg.g, percent),
+        b: th_blend(fg.b, bg.b, percent),
     }
 }
 
-priv fn th_dim_blend(fg: u8, bg: u8) -> u8 {
-    let num: u32 = fg.to_u32() * 62u32 + bg.to_u32() * 38u32 + 50u32
+priv fn th_blend(fg: u8, bg: u8, percent: u32) -> u8 {
+    let num: u32 = fg.to_u32() * percent + bg.to_u32() * (100u32 - percent) + 50u32
     (num / 100u32).to_u8()
 }
 

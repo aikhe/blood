@@ -1211,6 +1211,15 @@ priv fn op_erase_display(mut s: Screen, mode: u64, kind: EraseKind) {
     }
     let r: u64 = if mode == 0u64 { s.cursor.row + 1u64 } else { 0u64 }
     let stop: u64 = if mode == 1u64 { s.cursor.row } else { s.rows }
+    if (eff is .All) && s.marks.len() > 0u64 {
+        let top: u64 = s.live_abs_row(0u64)
+        let (from_abs, from_col, to_abs, to_col): (u64, u64, u64, u64) = match mode {
+            0u64 => (top + s.cursor.row, s.cursor.col, top + s.rows, 0u64),
+            1u64 => (top, 0u64, top + s.cursor.row, s.cursor.col + 1u64),
+            _ => (top, 0u64, top + s.rows, 0u64),
+        }
+        s.marks.erase_prompts(from_abs, from_col, to_abs, to_col)
+    }
     while r < stop {
         match eff {
             .All => { screen_erase_row_reset_size(mut s, r, 0u64, s.cols) },

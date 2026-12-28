@@ -47,6 +47,7 @@ _Static_assert(FACE_ID_CAP >= UI_FACE_SLOTS && FACE_ID_CAP <= 0x3FFFu, "face_cac
 #define FAMILY_CAP            128u
 #define PATH_CAP              1024u
 #define SCRIPT_CAP            128u
+#define FACE_FEATURES_CAP     64u
 #define UI_CLUSTER_SPACE      0x80000000u
 #define UI_CLUSTER_ICON       0x40000000u
 #define UI_CLUSTER_FLAGS      (UI_CLUSTER_SPACE | UI_CLUSTER_ICON)
@@ -84,6 +85,11 @@ typedef struct FaceSlot {
     bool                   axis_weight; // True when face uses a variable wght axis override
     bool                   set;
 } FaceSlot;
+
+typedef struct FaceFeatures {
+    DWRITE_FONT_FEATURE *items;
+    uint32_t             count;
+} FaceFeatures;
 
 typedef struct FaceCacheEntry {
     IDWriteFontFace    *face;
@@ -144,6 +150,7 @@ struct UiText {
     IDWriteFontFallback   *fallback;
     float                  scale;
     FaceSlot               slots[UI_FACE_SLOTS];
+    FaceFeatures           slot_features[UI_FACE_SLOTS];
     uint32_t               slot_rev[UI_FACE_SLOTS];
     FaceCacheEntry         face_cache[FACE_ID_CAP];
     uint32_t               face_cache_n;
@@ -1028,6 +1035,9 @@ void ui_text_destroy(UiText *t) {
     if (!t) return;
     for (uint32_t i = 0u; i < UI_FACE_SLOTS; i++) {
         if (t->slots[i].set) drop_slot(&t->slots[i]);
+        free(t->slot_features[i].items);
+        t->slot_features[i].items = NULL;
+        t->slot_features[i].count = 0u;
     }
     clear_face_cache(t);
     DW_RELEASE(t->fallback);
@@ -1135,8 +1145,102 @@ bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64
     if (t->slots[face].set) drop_slot(&t->slots[face]);
     t->slot_rev[face]++;
     t->atlas_full = true;
-    if (ok) t->slots[face] = found;
+    if (ok) {
+        t->slots[face] = found;
+    } else {
+        free(t->slot_features[face].items);
+        t->slot_features[face].items = NULL;
+        t->slot_features[face].count = 0u;
+    }
     return ok;
+}
+
+static inline bool is_feature_ws(uint8_t b) {
+    return b == ' ' || b == '\t' || b == '\r' || b == '\n';
+}
+
+// Parses a comma-separated OpenType feature list (e.g. "-calt,ss01,zero=1") and binds it to `face`.
+// Empty or whitespace-only clears features on `face`. Invalid input returns false without changing state.
+bool ui_text_set_face_features(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len) {
+    if (!t || face >= UI_FACE_SLOTS || (face > UI_FACE_TABULAR_MONO && face < UI_FACE_USER)
+        || spec_len > 4096uLL || (spec_len > 0uLL && !spec)) {
+        return false;
+    }
+    if (spec_len > 0uLL && memchr(spec, 0, (size_t)spec_len) != NULL) return false;
+    size_t start = 0u;
+    size_t end = (size_t)spec_len;
+    while (start < end && is_feature_ws(spec[start])) start++;
+    while (end > start && is_feature_ws(spec[end - 1u])) end--;
+
+    DWRITE_FONT_FEATURE parsed[FACE_FEATURES_CAP];
+    uint32_t count = 0u;
+    if (start < end) {
+        size_t pos = start;
+        for (;;) {
+            size_t comma = pos;
+            while (comma < end && spec[comma] != ',') comma++;
+            size_t tok_end = (comma == end) ? (size_t)spec_len : comma;
+            size_t ts = pos;
+            size_t te = comma;
+            while (ts < te && is_feature_ws(spec[ts])) ts++;
+            while (te > ts && is_feature_ws(spec[te - 1u])) te--;
+            if (ts == te || count >= FACE_FEATURES_CAP) return false;
+
+            uint32_t val = 1u;
+            bool has_sign = false;
+            if (spec[ts] == '+') { has_sign = true; val = 1u; ts++; }
+            else if (spec[ts] == '-') { has_sign = true; val = 0u; ts++; }
+            while (te - ts < 4u && te < tok_end && spec[te] == ' ') te++;
+            if (te - ts < 4u) return false;
+            uint8_t b0 = spec[ts];
+            if (b0 < 0x21u || b0 > 0x7Eu || b0 == '+' || b0 == '-' || b0 == ',' || b0 == '=') return false;
+            bool saw_space = false;
+            for (size_t k = 1u; k < 4u; k++) {
+                uint8_t b = spec[ts + k];
+                if (b < 0x20u || b > 0x7Eu || b == ',' || b == '=') return false;
+                if (b == ' ') saw_space = true;
+                else if (saw_space) return false;
+            }
+            const uint8_t *tag = spec + ts;
+            ts += 4u;
+            if (ts < te) {
+                if (has_sign || spec[ts] != '=') return false;
+                ts++;
+                size_t dlen = te - ts;
+                if (dlen == 0u || dlen > 5u) return false;
+                uint32_t num = 0u;
+                for (size_t k = 0u; k < dlen; k++) {
+                    uint8_t d = spec[ts + k];
+                    if (d < '0' || d > '9') return false;
+                    num = num * 10u + (uint32_t)(d - '0');
+                    if (num > 65535u) return false;
+                }
+                val = num;
+            }
+            parsed[count++] = (DWRITE_FONT_FEATURE){
+                .nameTag = DWRITE_MAKE_OPENTYPE_TAG(tag[0], tag[1], tag[2], tag[3]),
+                .parameter = val,
+            };
+            if (comma == end) break;
+            pos = comma + 1u;
+        }
+    }
+
+    FaceFeatures *dst = &t->slot_features[face];
+    if (dst->count == count && (count == 0u || memcmp(dst->items, parsed, (size_t)count * sizeof(DWRITE_FONT_FEATURE)) == 0)) {
+        return true;
+    }
+    DWRITE_FONT_FEATURE *items = NULL;
+    if (count > 0u) {
+        items = malloc((size_t)count * sizeof(DWRITE_FONT_FEATURE));
+        if (!items) return false;
+        memcpy(items, parsed, (size_t)count * sizeof(DWRITE_FONT_FEATURE));
+    }
+    free(dst->items);
+    dst->items = items;
+    dst->count = count;
+    t->slot_rev[face]++;
+    return true;
 }
 
 // -----------------------------------------------------------------------------
@@ -1425,6 +1529,7 @@ static uint32_t pick_shape_chunk_len(const WCHAR *wstr, uint32_t start, uint32_t
 
 static uint32_t shape_utf16(
     UiText *t, const FaceSlot *slot, IDWriteFontFace *primary_face,
+    const DWRITE_FONT_FEATURE *features, uint32_t feature_count,
     const WCHAR *wstr, uint32_t wlen, float base_em_px, bool intern_faces,
     float *out_width_px, bool *out_all_interned, bool *out_complete
 ) {
@@ -1547,6 +1652,16 @@ static uint32_t shape_utf16(
                     uint32_t max_g = (rlen * 3u) / 2u + 16u;
                     if (max_g > SHAPE_CALL_GLYPH_MAX) max_g = SHAPE_CALL_GLYPH_MAX;
 
+                    DWRITE_TYPOGRAPHIC_FEATURES typo = {
+                        .features = (DWRITE_FONT_FEATURE *)features,
+                        .featureCount = feature_count,
+                    };
+                    const void *feat_ptrs[1] = { &typo };
+                    UINT32 feat_lens[1] = { rlen };
+                    const void **f_ptr = feature_count > 0u ? feat_ptrs : NULL;
+                    const UINT32 *f_len = feature_count > 0u ? feat_lens : NULL;
+                    UINT32 f_ranges = feature_count > 0u ? 1u : 0u;
+
                     UINT32 actual = 0u;
                     HRESULT hrg = E_OUTOFMEMORY;
                     for (;;) {
@@ -1559,7 +1674,7 @@ static uint32_t shape_utf16(
                         actual = 0u;
                         hrg = t->analyzer->lpVtbl->GetGlyphs(
                             t->analyzer, wstr + rstart, rlen, run_face, FALSE, FALSE,
-                            &sink.runs[si].sa, L"", NULL, NULL, NULL, 0u,
+                            &sink.runs[si].sa, L"", NULL, f_ptr, f_len, f_ranges,
                             max_g, t->sh_cmap, t->sh_tprops, t->sh_gids, t->sh_gprops, &actual
                         );
                         if (hrg == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) && max_g < SHAPE_CALL_GLYPH_MAX) {
@@ -1575,7 +1690,7 @@ static uint32_t shape_utf16(
                     HRESULT hrp = t->analyzer->lpVtbl->GetGlyphPlacements(
                         t->analyzer, wstr + rstart, t->sh_cmap, t->sh_tprops, rlen,
                         t->sh_gids, t->sh_gprops, actual, run_face, run_em_quant,
-                        FALSE, FALSE, &sink.runs[si].sa, L"", NULL, NULL, 0u,
+                        FALSE, FALSE, &sink.runs[si].sa, L"", f_ptr, f_len, f_ranges,
                         t->sh_advs, t->sh_offs
                     );
                     if (FAILED(hrp)) { complete = false; continue; }
@@ -1698,7 +1813,9 @@ static uint32_t shape_cached_opsz(
     bool all_interned = false;
     bool complete = false;
     uint32_t n = shape_utf16(
-        t, &t->slots[face_slot], primary_face, t->u16_buf, wlen, em_px, true,
+        t, &t->slots[face_slot], primary_face,
+        t->slot_features[face_slot].items, t->slot_features[face_slot].count,
+        t->u16_buf, wlen, em_px, true,
         &tw, &all_interned, &complete
     );
     t->last_shape_complete = complete;
@@ -2187,7 +2304,11 @@ float ui_text_measure(
         if (ensure_u16_scratch(t, (uint32_t)text_len + 1u)) {
             uint32_t wlen = 0u;
             if (utf8_to_utf16_buf(text, text_len, t->u16_buf, t->u16_cap, &wlen) && wlen > 0u) {
-                (void)shape_utf16(t, use_slot, use_slot->face, t->u16_buf, wlen, em_px, false, &width_px, NULL, NULL);
+                (void)shape_utf16(
+                    t, use_slot, use_slot->face,
+                    t->slot_features[fslot].items, t->slot_features[fslot].count,
+                    t->u16_buf, wlen, em_px, false, &width_px, NULL, NULL
+                );
             }
         }
         drop_slot(&temp_slot);

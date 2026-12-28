@@ -4321,6 +4321,10 @@ bool ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t
     return g ? ui_text_register_face(g->text, face, spec, spec_len, weight) : false;
 }
 
+bool ui_gpu_set_face_features(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len) {
+    return g ? ui_text_set_face_features(g->text, face, spec, spec_len) : false;
+}
+
 // last_frame stores only image IDs, so drop replay when a referenced slot changes.
 // Leave target_fresh intact so an already-rendered offscreen target stays readable.
 static void invalidate_last_frame_for_image(UiGpu *g, uint32_t img) {
