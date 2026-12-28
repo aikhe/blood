@@ -1574,19 +1574,59 @@ static void win_set_active_state(WinShell *s, bool active, bool resync_dwm) {
     }
 }
 
+static void release_dcomp(WinShell *s);
+
+static bool recreate_dcomp(WinShell *s) {
+    if (!s || !s->uses_dcomp || s->headless || !s->hwnd) return false;
+    float saved_opacity = s->opacity;
+    release_dcomp(s);
+    BloodDCompDevice *dev = NULL;
+    BloodDCompTarget *target = NULL;
+    BloodDCompVisual *visual = NULL;
+    bool ok = SUCCEEDED(DCompositionCreateDevice(NULL, &DCOMP_IID_Device, (void **)&dev))
+        && dev != NULL
+        && SUCCEEDED(dev->lpVtbl->CreateTargetForHwnd(dev, s->hwnd, TRUE, &target))
+        && target != NULL
+        && SUCCEEDED(dev->lpVtbl->CreateVisual(dev, &visual))
+        && visual != NULL
+        && SUCCEEDED(target->lpVtbl->SetRoot(target, visual));
+    if (!ok) {
+        if (visual) (void)visual->lpVtbl->Release(visual);
+        if (target) (void)target->lpVtbl->Release(target);
+        if (dev) (void)dev->lpVtbl->Release(dev);
+        return false;
+    }
+    s->dcomp_dev = dev;
+    s->dcomp_target = target;
+    s->dcomp_visual = visual;
+    s->opacity = 1.0f;
+    if (saved_opacity < 1.0f) {
+        (void)blood_win_set_window_opacity(s->hwnd, saved_opacity);
+    }
+    return true;
+}
+
 static bool sync_dcomp_swapchain(WinShell *s) {
-    if (!s || !s->uses_dcomp || !s->dcomp_dev || !s->dcomp_visual || !s->gpu) return false;
+    if (!s || !s->uses_dcomp || !s->gpu) return false;
     void *sc = ui_gpu_swapchain(s->gpu);
     uint64_t gen = ui_gpu_swapchain_gen(s->gpu);
     if (!sc || gen == 0uLL) return false;
-    if (sc == s->bound_swapchain && gen == s->bound_swapchain_gen) return true;
-    HRESULT hr = s->dcomp_visual->lpVtbl->SetContent(s->dcomp_visual, (IUnknown *)sc);
-    if (FAILED(hr)) return false;
-    hr = s->dcomp_dev->lpVtbl->Commit(s->dcomp_dev);
-    if (FAILED(hr)) return false;
-    s->bound_swapchain = sc;
-    s->bound_swapchain_gen = gen;
-    return true;
+    if (s->dcomp_dev && s->dcomp_visual && sc == s->bound_swapchain && gen == s->bound_swapchain_gen) {
+        return true;
+    }
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if ((!s->dcomp_dev || !s->dcomp_visual) && !recreate_dcomp(s)) return false;
+        HRESULT hr = s->dcomp_visual->lpVtbl->SetContent(s->dcomp_visual, (IUnknown *)sc);
+        if (SUCCEEDED(hr)) hr = s->dcomp_dev->lpVtbl->Commit(s->dcomp_dev);
+        if (SUCCEEDED(hr)) {
+            s->bound_swapchain = sc;
+            s->bound_swapchain_gen = gen;
+            return true;
+        }
+        // DComp device can die alongside D3D11/DWM reset; recreate it once and retry.
+        if (attempt == 0 && !recreate_dcomp(s)) return false;
+    }
+    return false;
 }
 
 static void sync_ime_windows(WinShell *s) {
@@ -2702,6 +2742,17 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             }
             return 0;
         }
+
+        case WM_DWMCOMPOSITIONCHANGED:
+            s->bound_swapchain = NULL;
+            s->bound_swapchain_gen = 0uLL;
+            signal_wake(s);
+            return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+
+        case WM_DISPLAYCHANGE:
+        case WM_POWERBROADCAST:
+            signal_wake(s);
+            return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
 
         default:
             return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
@@ -4262,6 +4313,35 @@ uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_
     return ok ? 1uLL : 0uLL;
 }
 
+static void maybe_recover_gpu(WinShell *s, uint32_t *out_wait_ms, bool *out_need) {
+    uint32_t rec_wait_ms = 0u;
+    bool need_rec = ui_gpu_needs_recovery(s->gpu, &rec_wait_ms);
+    if (need_rec && rec_wait_ms == 0u) {
+        bool missed = false;
+        if (ui_gpu_recover_and_redraw(s->gpu, &missed)) {
+            if (s->uses_dcomp) (void)sync_dcomp_swapchain(s);
+            if (missed) {
+                (void)push_event_shell(s, (HostEvent){
+                    .kind = EV_RESIZE,
+                    .mods = 0u,
+                    .a = (int32_t)(s->w_pt * 16u),
+                    .b = (int32_t)(s->h_pt * 16u),
+                    .t_ns = mono_ns(),
+                });
+            }
+        }
+        need_rec = ui_gpu_needs_recovery(s->gpu, &rec_wait_ms);
+    } else if (!need_rec) {
+        if (ui_gpu_try_unocclude(s->gpu) && s->uses_dcomp) {
+            (void)sync_dcomp_swapchain(s);
+        } else if (s->uses_dcomp && !s->bound_swapchain) {
+            (void)sync_dcomp_swapchain(s);
+        }
+    }
+    if (out_wait_ms) *out_wait_ms = rec_wait_ms;
+    if (out_need) *out_need = need_rec;
+}
+
 // 10. blood_ui_poll
 static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap) {
     BORROW_SHELL(s, host);
@@ -4304,6 +4384,10 @@ static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf
     pump_win_messages();
     if (ui_shell_core_is_closing(&s->core)) return 0uLL;
 
+    uint32_t rec_wait_ms = 0u;
+    bool need_rec = false;
+    maybe_recover_gpu(s, &rec_wait_ms, &need_rec);
+
     uint64_t now = mono_ns();
     AcquireSRWLockExclusive(&s->mu);
     bool empty = (s->head == s->tail) && !s->quit_pending;
@@ -4320,6 +4404,9 @@ static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf
     bool sibling_pending = empty && !explicit_wake && any_live_inbox_pending();
     if (empty && !explicit_wake && !sibling_pending && !ui_shell_core_is_closing(&s->core)) {
         DWORD timeout = wait_ms > 2000uLL ? 2000u : (DWORD)wait_ms;
+        if (need_rec && rec_wait_ms > 0u && rec_wait_ms < timeout) {
+            timeout = rec_wait_ms;
+        }
         HANDLE frame_ev = NULL;
         if (drive_ticks) {
             if (!s->hidden && (!s->hwnd || !IsIconic(s->hwnd))) {
@@ -4333,9 +4420,9 @@ static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf
             }
         }
         if (timeout > 0u) {
-            // Slots: self wake + global wake + self frame + up to UI_MAX_WINDOWS-1 sibling frames + hires timer.
-            HANDLE handles[UI_MAX_WINDOWS + 3u] = { 0 };
-            _Static_assert(UI_MAX_WINDOWS + 3u < MAXIMUM_WAIT_OBJECTS, "wait handle count fits MsgWaitForMultipleObjectsEx");
+            // Slots: self wake + global wake + self frame + dev_removed + up to UI_MAX_WINDOWS-1 sibling frames + hires timer.
+            HANDLE handles[UI_MAX_WINDOWS + 4u] = { 0 };
+            _Static_assert(UI_MAX_WINDOWS + 4u < MAXIMUM_WAIT_OBJECTS, "wait handle count fits MsgWaitForMultipleObjectsEx");
             DWORD n_handles = 0u;
             DWORD frame_idx = 0u;
             if (s->wake_event) handles[n_handles++] = s->wake_event;
@@ -4345,6 +4432,8 @@ static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf
                 frame_idx = n_handles;
                 handles[n_handles++] = frame_ev;
             }
+            HANDLE dev_rem_ev = (HANDLE)ui_gpu_device_removed_handle(s->gpu);
+            if (dev_rem_ev) handles[n_handles++] = dev_rem_ev;
 
             // Include animating same-thread sibling swapchains so polling an idle/hidden window
             // still wakes on sibling VSync (120/165/240 Hz) without polling.
@@ -4354,7 +4443,7 @@ static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf
             uint64_t sib_ids[UI_MAX_WINDOWS] = { 0 };
             DWORD sib_idx[UI_MAX_WINDOWS] = { 0 };
             uint32_t n_sib = 0u;
-            for (uint32_t i = 0u; i < sib_ctx.count && n_handles + 1u < UI_MAX_WINDOWS + 3u; i++) {
+            for (uint32_t i = 0u; i < sib_ctx.count && n_handles + 1u < UI_MAX_WINDOWS + 4u; i++) {
                 uint64_t sid = sib_ctx.ids[i];
                 WinShell *sib = (WinShell *)ui_host_table_borrow(&g_shells, sid);
                 if (!sib) continue;
@@ -4427,6 +4516,7 @@ static uint64_t poll_internal(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf
         }
         pump_win_messages();
         if (ui_shell_core_is_closing(&s->core)) return 0uLL;
+        maybe_recover_gpu(s, NULL, NULL);
     }
 
     now = mono_ns();
