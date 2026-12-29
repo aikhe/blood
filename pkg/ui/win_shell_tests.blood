@@ -3139,3 +3139,122 @@ int main(void) {
         assert ran.stderr.contains("${msg}4500")
     }
 }
+
+test "Windows D3D11 renders full-color BGRA8 emoji, evicts icon cache entries, and applies OpenType font_features" {
+    if std.os.target_os() != 2u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_win_emoji_feat")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cpath: str = td.join("win_emoji_feat.c")?
+        let exe: str = td.join("win_emoji_feat.exe")?
+        let c_src: str = r##"#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "pkg/ui/ui_clips.h"
+#include "pkg/ui/win/ui_win.h"
+
+static void count_px(const uint8_t *bgra, uint32_t w, uint32_t h,
+                     uint32_t x0, uint32_t y0, uint32_t bw, uint32_t bh,
+                     size_t *out_lit, size_t *out_colored) {
+    size_t lit = 0u, colored = 0u;
+    for (uint32_t y = y0; y < y0 + bh && y < h; y++) {
+        for (uint32_t x = x0; x < x0 + bw && x < w; x++) {
+            const uint8_t *p = bgra + ((size_t)y * w + x) * 4u;
+            int b = p[0], g = p[1], r = p[2];
+            if (b > 40 || g > 40 || r > 40) lit++;
+            int hi = r > g ? (r > b ? r : b) : (g > b ? g : b);
+            int lo = r < g ? (r < b ? r : b) : (g < b ? g : b);
+            if (hi - lo > 40) colored++;
+        }
+    }
+    *out_lit = lit;
+    *out_colored = colored;
+}
+
+int main(void) {
+    if ((blood_ui_capabilities() & UI_CAP_ICONS) == 0uLL) return 1;
+    const uint8_t title[] = "WinEmojiFeat";
+    const uint32_t W = 400u, H = 160u;
+    uint64_t host = blood_ui_open(W, H, title, 12uLL, UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+    if (!host) return 2;
+
+    const char *fire = "\xF0\x9F\x94\xA5";
+    const char *heart = "\xE2\x9D\xA4\xEF\xB8\x8F";
+    const char *flag_us = "\xF0\x9F\x87\xBA\xF0\x9F\x87\xB8";
+    const char *inline_s = "Hi \xF0\x9F\x94\xA5 \xE2\x9D\xA4\xEF\xB8\x8E";
+    uint8_t pool[256];
+    uint32_t po = 0u;
+    uint32_t o_fire = po, l_fire = (uint32_t)strlen(fire); memcpy(pool + po, fire, l_fire); po += l_fire;
+    uint32_t o_hrt  = po, l_hrt  = (uint32_t)strlen(heart); memcpy(pool + po, heart, l_hrt); po += l_hrt;
+    uint32_t o_flag = po, l_flag = (uint32_t)strlen(flag_us); memcpy(pool + po, flag_us, l_flag); po += l_flag;
+    uint32_t o_inl  = po, l_inl  = (uint32_t)strlen(inline_s); memcpy(pool + po, inline_s, l_inl); po += l_inl;
+
+    IconRun ics[4];
+    memset(ics, 0, sizeof(ics));
+    ics[0] = (IconRun){ .rect = { 10, 10, 40, 40 }, .byte_off = o_fire, .byte_len = l_fire, .kind = UI_ICON_EMOJI, .rgba = { 0, 0, 0, 255 } };
+    ics[1] = (IconRun){ .rect = { 60, 10, 40, 40 }, .byte_off = o_hrt, .byte_len = l_hrt, .kind = UI_ICON_EMOJI, .rgba = { 0, 0, 0, 255 } };
+    ics[2] = (IconRun){ .rect = { 110, 10, 40, 40 }, .byte_off = o_fire, .byte_len = l_fire, .kind = UI_ICON_EMOJI, .rgba = { 0, 0, 0, 140 } };
+    ics[3] = (IconRun){ .rect = { 160, 10, 40, 40 }, .byte_off = o_flag, .byte_len = l_flag, .kind = UI_ICON_EMOJI, .rgba = { 0, 0, 0, 255 } };
+
+    TextRun tr;
+    memset(&tr, 0, sizeof(tr));
+    tr.rect = (blood_f32x4){ 10, 70, 240, 40 };
+    tr.byte_off = o_inl; tr.byte_len = l_inl; tr.size_milli = 24u * 64u;
+    tr.rgba[0] = 240; tr.rgba[1] = 240; tr.rgba[2] = 240; tr.rgba[3] = 255;
+
+    (void)blood_ui_present_frame(host, NULL, 0, NULL, 0, ics, 4, &tr, 1, pool, po, NULL, 0, NULL, 0, NULL, 0, 0, 0);
+    size_t nbytes = (size_t)W * H * 4u;
+    uint8_t *bgra = (uint8_t *)calloc(1u, nbytes);
+    if (!bgra) { blood_ui_close(host); return 3; }
+    if (blood_ui_read_pixels(host, bgra, nbytes) != nbytes) { free(bgra); blood_ui_close(host); return 4; }
+
+    size_t l0, c0, l1, c1, l2, c2, l3, c3, l4, c4;
+    count_px(bgra, W, H, 10, 10, 40, 40, &l0, &c0);
+    count_px(bgra, W, H, 60, 10, 40, 40, &l1, &c1);
+    count_px(bgra, W, H, 110, 10, 40, 40, &l2, &c2);
+    count_px(bgra, W, H, 160, 10, 40, 40, &l3, &c3);
+    count_px(bgra, W, H, 10, 70, 200, 40, &l4, &c4);
+
+    uint64_t ev_miss = blood_ui_evict_icon(host, (const uint8_t *)"missing", 7);
+    uint64_t ev_fire = blood_ui_evict_icon(host, (const uint8_t *)fire, l_fire);
+    uint64_t ev_fire2 = blood_ui_evict_icon(host, (const uint8_t *)fire, l_fire);
+    uint64_t ev_all = blood_ui_evict_icon(host, NULL, 0);
+
+    // Re-render after full eviction must repopulate cleanly.
+    (void)blood_ui_present_frame(host, NULL, 0, NULL, 0, ics, 2, NULL, 0, pool, po, NULL, 0, NULL, 0, NULL, 0, 0, 0);
+    size_t l5 = 0u, c5 = 0u;
+    if (blood_ui_read_pixels(host, bgra, nbytes) == nbytes) {
+        count_px(bgra, W, H, 10, 10, 40, 40, &l5, &c5);
+    }
+
+    int feat_ok = (blood_ui_font_features(host, UI_FACE_USER, (const uint8_t *)"bad!!", 5) == 0uLL)
+               && (blood_ui_font_features(host, UI_FACE_ICON, (const uint8_t *)"-calt", 5) == 0uLL)
+               && (blood_ui_font_features(host, UI_FACE_EMOJI, (const uint8_t *)"-calt", 5) == 0uLL)
+               && (blood_ui_font_features(host, UI_FACE_USER, (const uint8_t *)"-calt,-liga,ss01,zero=1", 23) == 1uLL)
+               && (blood_ui_font_features(host, UI_FACE_USER, (const uint8_t *)"", 0) == 1uLL);
+
+    free(bgra);
+    blood_ui_close(host);
+    return (c0 > 100u && c1 > 100u && c2 > 50u && l3 > 20u && c4 > 50u && c5 > 100u
+         && ev_miss == 0uLL && ev_fire == 1uLL && ev_fire2 == 0uLL && ev_all == 2uLL && feat_ok) ? 0 : 5;
+}
+"##
+        std.sys.write_text(cpath, c_src)?
+        let argv: Vec<str> = [
+            "clang.exe", "-std=c23", "-O1", "-Wall", "-Wextra", "-Wshadow", "-Werror",
+            "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS",
+            win_host_target_flag(),
+            "-I.", "-Ipkg/ui", "-Ipkg/ui/mac", "-Ipkg/ui/win",
+            "pkg/ui/win/d3d11_win.c", "pkg/ui/win/text_win.c", "pkg/ui/win/shell_win.c",
+            "pkg/ui/win/uia_win.c", cpath,
+            "-ld3d11", "-ldxgi", "-ldwrite", "-ldcomp", "-ldwmapi", "-limm32",
+            "-lole32", "-loleaut32", "-ldxguid", "-luser32", "-lgdi32",
+            "-o", exe.clone(),
+        ]
+        let built = run_cmd(argv)?
+        assert built.status is std.sys.Exit.Code { code: 0 }
+        let out = run_cmd([exe])?
+        assert out.status is std.sys.Exit.Code { code: 0 }
+    }
+}

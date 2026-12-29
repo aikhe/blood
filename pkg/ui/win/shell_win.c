@@ -4602,9 +4602,9 @@ uint64_t blood_ui_gpu_fence(uint64_t host, uint64_t token) {
     return s ? ui_gpu_pending_fence(s->gpu, token) : 0;
 }
 
-// Lower `IconRun` entries into centered DirectWrite `TextRun`s reusing per-shell scratch buffers.
-// `UI_CAP_ICONS` stays unset because full-color BGRA8 icon atlasing and `blood_ui_evict_icon` are
-// not implemented yet; this keeps SF Symbols, file icons, and emoji visible on Windows.
+// Lower `IconRun` entries into DirectWrite `TextRun`s reusing per-shell scratch buffers.
+// `UI_ICON_EMOJI` routes to `UI_FACE_EMOJI` for full-color BGRA8 COLR/CPAL atlasing (with
+// `UI_CAP_ICONS` and `blood_ui_evict_icon`), while monochrome symbols/file icons use Segoe Fluent Icons.
 typedef struct WinIconMap {
     const char *name;
     const char *fluent; // Segoe Fluent Icons / Segoe MDL2 Assets UTF-8 (or emoji UTF-8 when !is_pua)
@@ -5084,12 +5084,14 @@ static void win_lower_icons(
         const uint8_t *name = text_bytes + ic->byte_off;
         const char *glyph = NULL;
         uint8_t face = 0u;
-        bool passthrough = (base_kind == UI_ICON_EMOJI)
+        bool is_emoji_icon = (base_kind == UI_ICON_EMOJI);
+        bool passthrough = is_emoji_icon
                         || (base_kind == UI_ICON_SYMBOL && ((name[0] & 0x80u) != 0u || win_is_ascii_keycap(name, ic->byte_len)));
         if (passthrough) {
             if (!win_utf8_valid(name, ic->byte_len)) continue;
             tr.byte_off = ic->byte_off;
             tr.byte_len = ic->byte_len;
+            if (is_emoji_icon) face = (uint8_t)UI_FACE_EMOJI;
         } else if (base_kind == UI_ICON_FILE) {
             bool is_dir = win_icon_is_folder(name, ic->byte_len);
             if (has_icon_face) {
@@ -5103,18 +5105,20 @@ static void win_lower_icons(
         }
         tr.face = face;
 
-        // File and emoji icons ignore size_milli (matching macOS). Symbol icons clamp explicit
-        // size_milli to 0.95*side, and face==0 glyphs are fitted against actual shaped advance
-        // (scale=0.0f reuses t->scale's cache) so wide emoji/VS16/ZWJ never ellipsize while
-        // narrow text/VS15 symbols keep their full size.
+        // File and emoji icons ignore size_milli (matching macOS). UI_FACE_EMOJI fits and optically
+        // centers itself into tr.rect inside text_win.c; symbol icons clamp explicit size_milli to
+        // 0.95*side, and face==0 glyphs are fitted against actual shaped advance so wide clusters
+        // never ellipsize while narrow text/VS15 symbols keep their full size.
         float side = fminf(ic->rect[2], ic->rect[3]);
         float pt;
-        if (base_kind == UI_ICON_SYMBOL && ic->size_milli != 0u) {
+        if (is_emoji_icon) {
+            pt = side;
+        } else if (base_kind == UI_ICON_SYMBOL && ic->size_milli != 0u) {
             float cap_pt = fmaxf(side * 0.95f, 1.0f);
             float req_pt = (float)ic->size_milli / 64.0f;
             pt = req_pt < cap_pt ? req_pt : cap_pt;
         } else {
-            pt = side * ((base_kind == UI_ICON_EMOJI) ? 0.65f : 0.8f);
+            pt = side * 0.8f;
         }
         if (face == 0u && side > 1.0f) {
             const uint8_t *gb = glyph ? (const uint8_t *)glyph : name;
@@ -5892,10 +5896,13 @@ uint64_t blood_ui_clear_external_texture(uint64_t host, uint64_t slot) {
     return ui_gpu_clear_external_texture(s->gpu, (uint32_t)slot) ? 1uLL : 0uLL;
 }
 
-// 28. blood_ui_evict_icon (UI_CAP_ICONS unset)
+// 28. blood_ui_evict_icon (UI_CAP_ICONS)
 uint64_t blood_ui_evict_icon(uint64_t host, const uint8_t *key, uint64_t key_len) {
-    (void)host; (void)key; (void)key_len;
-    return 0uLL;
+    BORROW_SHELL(s, host);
+    if (!s || !s->gpu || key_len > 4096uLL || (key_len > 0uLL && !key)) return 0uLL;
+    uint64_t evicted = ui_gpu_evict_icon(s->gpu, key, key_len);
+    if (evicted > 0uLL) s->cap_frame.valid = false;
+    return evicted;
 }
 
 // 29. blood_ui_haptic (UI_CAP_HAPTICS unset)
@@ -6214,7 +6221,9 @@ uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *fea
     BORROW_SHELL(s, host);
     if (!s || !s->gpu || face >= UI_FACE_SLOTS) return 0uLL;
     if (features_len > 0uLL && !features) return 0uLL;
-    return ui_gpu_set_face_features(s->gpu, (uint32_t)face, features, features_len) ? 1uLL : 0uLL;
+    bool ok = ui_gpu_set_face_features(s->gpu, (uint32_t)face, features, features_len);
+    if (ok) s->cap_frame.valid = false;
+    return ok ? 1uLL : 0uLL;
 }
 
 // 48. blood_ui_wait

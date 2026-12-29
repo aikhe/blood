@@ -48,9 +48,13 @@ _Static_assert(FACE_ID_CAP >= UI_FACE_SLOTS && FACE_ID_CAP <= 0x3FFFu, "face_cac
 #define PATH_CAP              1024u
 #define SCRIPT_CAP            128u
 #define FACE_FEATURES_CAP     64u
+#define ICON_CACHE_BITS       11u
+#define ICON_CACHE_CAP        (1u << ICON_CACHE_BITS)
+#define COLR_LAYER_CAP        256u
 #define UI_CLUSTER_SPACE      0x80000000u
 #define UI_CLUSTER_ICON       0x40000000u
-#define UI_CLUSTER_FLAGS      (UI_CLUSTER_SPACE | UI_CLUSTER_ICON)
+#define UI_CLUSTER_NO_COLOR   0x20000000u
+#define UI_CLUSTER_FLAGS      (UI_CLUSTER_SPACE | UI_CLUSTER_ICON | UI_CLUSTER_NO_COLOR)
 
 // Bounded <= 4 MB shaped-glyph + width cache (~3.59 MB ceiling), grown lazily on demand.
 #define SHAPE_CACHE_BITS       11u
@@ -95,6 +99,7 @@ typedef struct FaceCacheEntry {
     IDWriteFontFace    *face;
     DWRITE_FONT_METRICS metrics;
     uint16_t            id;
+    bool                has_colr;
 } FaceCacheEntry;
 
 typedef struct GlyphEntry {
@@ -103,7 +108,17 @@ typedef struct GlyphEntry {
     int16_t  bx, by;
     bool     used;
     bool     has_ct;
+    bool     is_color;
 } GlyphEntry;
+
+typedef struct ColorIconEntry {
+    uint64_t key;
+    uint64_t khash;
+    uint16_t x, y, w, h;
+    bool     used;
+    bool     evicted;
+    bool     is_color;
+} ColorIconEntry;
 
 typedef struct ShapedGlyph {
     IDWriteFontFace *face;
@@ -155,21 +170,35 @@ struct UiText {
     FaceCacheEntry         face_cache[FACE_ID_CAP];
     uint32_t               face_cache_n;
     uint16_t               next_face_id;
+    FaceSlot               emoji_slot;
+    bool                   emoji_slot_tried;
     GlyphEntry             glyphs[GLYPH_CAP];
-    uint8_t               *atlas;       // Committed down to the last used row
+    ColorIconEntry        *icon_cache;       // Lazily allocated ICON_CACHE_CAP entries
+    uint8_t               *atlas;            // Committed down to the last used row
     size_t                 atlas_bytes;
-    uint8_t               *atlas_rgba;  // Lazily reserved UI_ATLAS_DIM^2 * 4 ClearType 3x1 atlas (committed on demand)
+    uint8_t               *atlas_rgba;       // Lazily reserved UI_ATLAS_DIM^2 * 4 ClearType 3x1 atlas (committed on demand)
     size_t                 atlas_rgba_bytes;
-    uint8_t               *scratch;     // GLYPH_MAX_PX * GLYPH_MAX_PX
-    uint8_t               *scratch_rgb; // Lazily allocated GLYPH_MAX_PX * GLYPH_MAX_PX * 3
+    uint8_t               *atlas_color;      // Lazily reserved UI_ATLAS_DIM^2 * 4 BGRA8 color emoji & icon atlas
+    size_t                 atlas_color_bytes;
+    uint8_t               *scratch;          // GLYPH_MAX_PX * GLYPH_MAX_PX
+    uint8_t               *scratch_rgb;      // Lazily allocated GLYPH_MAX_PX * GLYPH_MAX_PX * 3
+    float                 *scratch_color_f;  // Lazily allocated GLYPH_MAX_PX * GLYPH_MAX_PX * 4 floats
+    uint8_t               *scratch_bgra;     // Lazily allocated GLYPH_MAX_PX * GLYPH_MAX_PX * 4 BGRA8
     uint32_t               shelf_x, shelf_y, shelf_h;
     uint32_t               dirty_y0, dirty_y1;
     uint32_t               ct_dirty_y0, ct_dirty_y1;
+    uint32_t               color_shelf_x, color_shelf_y, color_shelf_h;
+    uint32_t               color_dirty_y0, color_dirty_y1;
     uint64_t               atlas_epoch;
+    uint64_t               color_atlas_epoch;
     uint32_t              *ct_mask;
     uint32_t               ct_mask_cap;
+    uint32_t              *color_mask;
+    uint32_t               color_mask_cap;
     bool                   cleartype;
     bool                   atlas_full;
+    bool                   color_atlas_full;
+    bool                   has_color_text_glyphs;
     bool                   last_shape_complete;
     ShapedGlyph           *shaped;
     uint32_t               shaped_cap;
@@ -488,23 +517,64 @@ static uint16_t intern_face(UiText *t, IDWriteFontFace *face, DWRITE_FONT_METRIC
     DWRITE_FONT_METRICS fm;
     memset(&fm, 0, sizeof(fm));
     face->lpVtbl->GetMetrics(face, &fm);
+    const void *tbl_data = NULL;
+    UINT32 tbl_size = 0u;
+    void *tbl_ctx = NULL;
+    BOOL has_colr = FALSE;
+    if (SUCCEEDED(face->lpVtbl->TryGetFontTable(
+            face, DWRITE_MAKE_OPENTYPE_TAG('C', 'O', 'L', 'R'),
+            &tbl_data, &tbl_size, &tbl_ctx, &has_colr))) {
+        if (has_colr) face->lpVtbl->ReleaseFontTable(face, tbl_ctx);
+    } else {
+        has_colr = FALSE;
+    }
     uint16_t id = t->next_face_id++;
     if (id == 0u) id = t->next_face_id++;
-    t->face_cache[t->face_cache_n++] = (FaceCacheEntry){ .face = face, .metrics = fm, .id = id };
+    t->face_cache[t->face_cache_n++] = (FaceCacheEntry){
+        .face = face, .metrics = fm, .id = id, .has_colr = (has_colr != FALSE),
+    };
     if (out_metrics) *out_metrics = fm;
     return id;
+}
+
+static bool face_id_has_colr(const UiText *t, uint16_t face_id) {
+    if (!t || face_id == 0u) return false;
+    for (uint32_t i = 0u; i < t->face_cache_n; i++) {
+        if (t->face_cache[i].id == face_id) return t->face_cache[i].has_colr;
+    }
+    return false;
+}
+
+static void forget_color_atlas_only(UiText *t) {
+    if (!t) return;
+    t->color_atlas_epoch++;
+    if (t->icon_cache) {
+        memset(t->icon_cache, 0, sizeof(ColorIconEntry) * ICON_CACHE_CAP);
+    }
+    if (t->atlas_color) {
+        (void)VirtualFree(t->atlas_color, 0u, MEM_DECOMMIT);
+        t->atlas_color_bytes = 0u;
+    }
+    t->color_shelf_x = 2u;
+    t->color_shelf_y = 2u;
+    t->color_shelf_h = 0u;
+    t->color_dirty_y0 = UI_ATLAS_DIM;
+    t->color_dirty_y1 = 0u;
+    t->color_atlas_full = false;
 }
 
 static void forget_glyphs(UiText *t) {
     t->atlas_epoch++;
     clear_shape_cache(t);
     memset(t->glyphs, 0, sizeof(t->glyphs));
+    t->has_color_text_glyphs = false;
     (void)VirtualFree(t->atlas, 0u, MEM_DECOMMIT);
     t->atlas_bytes = 0u;
     if (t->atlas_rgba) {
         (void)VirtualFree(t->atlas_rgba, 0u, MEM_DECOMMIT);
         t->atlas_rgba_bytes = 0u;
     }
+    forget_color_atlas_only(t);
     t->ct_dirty_y0 = UI_ATLAS_DIM;
     t->ct_dirty_y1 = 0u;
     t->shelf_x = 1u;
@@ -518,6 +588,9 @@ static void forget_glyphs(UiText *t) {
         if (t->slots[i].set && t->slots[i].face) {
             t->slots[i].face_id = intern_face(t, t->slots[i].face, &t->slots[i].metrics);
         }
+    }
+    if (t->emoji_slot.set && t->emoji_slot.face) {
+        t->emoji_slot.face_id = intern_face(t, t->emoji_slot.face, &t->emoji_slot.metrics);
     }
 }
 
@@ -1054,6 +1127,7 @@ void ui_text_destroy(UiText *t) {
         t->slot_features[i].items = NULL;
         t->slot_features[i].count = 0u;
     }
+    if (t->emoji_slot.set) drop_slot(&t->emoji_slot);
     clear_face_cache(t);
     DW_RELEASE(t->fallback);
     DW_RELEASE(t->analyzer);
@@ -1071,8 +1145,12 @@ void ui_text_destroy(UiText *t) {
     free(t->sh_cmap);
     free(t->u16_buf);
     free(t->shaped);
+    free(t->icon_cache);
+    free(t->scratch_bgra);
+    free(t->scratch_color_f);
     free(t->scratch_rgb);
     free(t->scratch);
+    free_pages(t->atlas_color);
     free_pages(t->atlas_rgba);
     free_pages(t->atlas);
     free(t);
@@ -1085,11 +1163,16 @@ void ui_text_set_scale(UiText *t, float scale) {
 }
 
 void ui_text_begin_frame(UiText *t) {
-    if (t && t->atlas_full) forget_glyphs(t);
+    if (!t) return;
+    if (t->atlas_full || (t->color_atlas_full && t->has_color_text_glyphs)) {
+        forget_glyphs(t);
+    } else if (t->color_atlas_full) {
+        forget_color_atlas_only(t);
+    }
 }
 
 bool ui_text_atlas_full(const UiText *t) {
-    return t != NULL && t->atlas_full;
+    return t != NULL && (t->atlas_full || t->color_atlas_full);
 }
 
 static bool utf8_to_utf16_buf(const uint8_t *s, uint64_t len, WCHAR *out, uint32_t out_cap, uint32_t *out_len) {
@@ -1307,13 +1390,215 @@ static bool ensure_ct_atlas(UiText *t) {
     return true;
 }
 
+static bool ensure_color_atlas(UiText *t) {
+    if (!t) return false;
+    if (!t->atlas_color) {
+        t->atlas_color = reserve_pages((size_t)UI_ATLAS_DIM * UI_ATLAS_DIM * 4u);
+        if (!t->atlas_color) return false;
+        t->atlas_color_bytes = 0u;
+        t->color_shelf_x = 2u;
+        t->color_shelf_y = 2u;
+        t->color_shelf_h = 0u;
+        t->color_dirty_y0 = UI_ATLAS_DIM;
+        t->color_dirty_y1 = 0u;
+    }
+    if (!t->scratch_color_f) {
+        t->scratch_color_f = malloc((size_t)GLYPH_MAX_PX * GLYPH_MAX_PX * 4u * sizeof(float));
+        if (!t->scratch_color_f) return false;
+    }
+    if (!t->scratch_bgra) {
+        t->scratch_bgra = malloc((size_t)GLYPH_MAX_PX * GLYPH_MAX_PX * 4u);
+        if (!t->scratch_bgra) return false;
+    }
+    return true;
+}
+
+static bool alloc_color_shelf(UiText *t, uint32_t w, uint32_t h, uint32_t *out_x, uint32_t *out_y) {
+    if (!ensure_color_atlas(t) || w == 0u || h == 0u || w + 4u > UI_ATLAS_DIM || h + 4u > UI_ATLAS_DIM) {
+        return false;
+    }
+    if (t->color_shelf_x + w + 2u > UI_ATLAS_DIM) {
+        t->color_shelf_x = 2u;
+        t->color_shelf_y += t->color_shelf_h + 2u;
+        t->color_shelf_h = 0u;
+    }
+    if (t->color_shelf_y + h + 2u > UI_ATLAS_DIM) {
+        t->color_atlas_full = true;
+        return false;
+    }
+    uint32_t ax = t->color_shelf_x;
+    uint32_t ay = t->color_shelf_y;
+    if (!commit_pages(t->atlas_color, &t->atlas_color_bytes, (size_t)(ay + h + 2u) * UI_ATLAS_DIM * 4u)) {
+        return false;
+    }
+    t->color_shelf_x += w + 2u;
+    if (h > t->color_shelf_h) t->color_shelf_h = h;
+    if (ay < t->color_dirty_y0) t->color_dirty_y0 = ay;
+    if (ay + h > t->color_dirty_y1) t->color_dirty_y1 = ay + h;
+    *out_x = ax;
+    *out_y = ay;
+    return true;
+}
+
+typedef struct ColrLayer {
+    IDWriteGlyphRunAnalysis *analysis;
+    RECT                     bounds;
+    DWRITE_COLOR_F           color;
+    UINT16                   palette_index;
+} ColrLayer;
+
+// Translates a glyph run via DirectWrite COLR/CPAL and composites layers back-to-front into
+// t->scratch_bgra as sRGB-premultiplied BGRA8. Returns false if the run has no color layers.
+static bool raster_colr_run_bgra(
+    UiText *t, const DWRITE_GLYPH_RUN *gr, float bx, float by,
+    int32_t *out_left, int32_t *out_top, uint32_t *out_w, uint32_t *out_h
+) {
+    if (!t || !t->factory || !gr || gr->glyphCount == 0u) return false;
+    IDWriteColorGlyphRunEnumerator *en = NULL;
+    HRESULT hr = t->factory->lpVtbl->TranslateColorGlyphRun(
+        t->factory, bx, by, gr, NULL, DWRITE_MEASURING_MODE_NATURAL, NULL, 0u, &en
+    );
+    if (FAILED(hr) || !en) return false;
+
+    ColrLayer layers[COLR_LAYER_CAP];
+    uint32_t ln = 0u;
+    bool any_colored = false;
+    bool have_bounds = false;
+    int32_t u_left = 0, u_top = 0, u_right = 0, u_bottom = 0;
+
+    BOOL has = FALSE;
+    while (ln < COLR_LAYER_CAP && SUCCEEDED(en->lpVtbl->MoveNext(en, &has)) && has) {
+        const DWRITE_COLOR_GLYPH_RUN *cgr = NULL;
+        if (FAILED(en->lpVtbl->GetCurrentRun(en, &cgr)) || !cgr || cgr->glyphRun.glyphCount == 0u) {
+            continue;
+        }
+        IDWriteGlyphRunAnalysis *ga = NULL;
+        HRESULT hga = t->factory->lpVtbl->CreateGlyphRunAnalysis(
+            t->factory,
+            &cgr->glyphRun,
+            NULL,
+            DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC,
+            DWRITE_MEASURING_MODE_NATURAL,
+            DWRITE_GRID_FIT_MODE_ENABLED,
+            DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+            cgr->baselineOriginX,
+            cgr->baselineOriginY,
+            &ga
+        );
+        if (FAILED(hga) || !ga) continue;
+        RECT b = { 0, 0, 0, 0 };
+        HRESULT hrb = ga->lpVtbl->GetAlphaTextureBounds(ga, DWRITE_TEXTURE_ALIASED_1x1, &b);
+        int32_t bw = b.right - b.left;
+        int32_t bh = b.bottom - b.top;
+        if (FAILED(hrb) || bw <= 0 || bh <= 0 || (uint32_t)bw > GLYPH_MAX_PX || (uint32_t)bh > GLYPH_MAX_PX) {
+            DW_RELEASE(ga);
+            continue;
+        }
+        if (!have_bounds) {
+            u_left = b.left; u_top = b.top; u_right = b.right; u_bottom = b.bottom;
+            have_bounds = true;
+        } else {
+            if (b.left < u_left) u_left = b.left;
+            if (b.top < u_top) u_top = b.top;
+            if (b.right > u_right) u_right = b.right;
+            if (b.bottom > u_bottom) u_bottom = b.bottom;
+        }
+        if (cgr->paletteIndex != DWRITE_NO_PALETTE_INDEX) any_colored = true;
+        layers[ln++] = (ColrLayer){
+            .analysis = ga,
+            .bounds = b,
+            .color = cgr->runColor,
+            .palette_index = cgr->paletteIndex,
+        };
+    }
+    DW_RELEASE(en);
+
+    int32_t uw_i = u_right - u_left;
+    int32_t uh_i = u_bottom - u_top;
+    if (ln == 0u || !any_colored || !have_bounds || uw_i <= 0 || uh_i <= 0
+        || (uint32_t)uw_i > GLYPH_MAX_PX || (uint32_t)uh_i > GLYPH_MAX_PX
+        || !ensure_color_atlas(t)) {
+        for (uint32_t i = 0u; i < ln; i++) DW_RELEASE(layers[i].analysis);
+        return false;
+    }
+
+    uint32_t uw = (uint32_t)uw_i;
+    uint32_t uh = (uint32_t)uh_i;
+    float *acc = t->scratch_color_f;
+    memset(acc, 0, (size_t)uw * (size_t)uh * 4u * sizeof(float));
+
+    for (uint32_t i = 0u; i < ln; i++) {
+        RECT lb = layers[i].bounds;
+        uint32_t lw = (uint32_t)(lb.right - lb.left);
+        uint32_t lh = (uint32_t)(lb.bottom - lb.top);
+        HRESULT hrt = layers[i].analysis->lpVtbl->CreateAlphaTexture(
+            layers[i].analysis, DWRITE_TEXTURE_ALIASED_1x1, &lb, t->scratch, lw * lh
+        );
+        DW_RELEASE(layers[i].analysis);
+        if (FAILED(hrt)) continue;
+
+        float lr = 1.0f, lg = 1.0f, lb_c = 1.0f, la = 1.0f;
+        if (layers[i].palette_index != DWRITE_NO_PALETTE_INDEX) {
+            lr = fminf(fmaxf(layers[i].color.r, 0.0f), 1.0f);
+            lg = fminf(fmaxf(layers[i].color.g, 0.0f), 1.0f);
+            lb_c = fminf(fmaxf(layers[i].color.b, 0.0f), 1.0f);
+            la = fminf(fmaxf(layers[i].color.a, 0.0f), 1.0f);
+        }
+        if (la <= 0.0f) continue;
+        uint32_t ox = (uint32_t)(lb.left - u_left);
+        uint32_t oy = (uint32_t)(lb.top - u_top);
+        for (uint32_t r = 0u; r < lh; r++) {
+            const uint8_t *src = t->scratch + (size_t)r * lw;
+            float *dst_row = acc + ((size_t)(oy + r) * uw + ox) * 4u;
+            for (uint32_t c = 0u; c < lw; c++) {
+                uint8_t cov8 = src[c];
+                if (cov8 == 0u) continue;
+                float sa = la * ((float)cov8 * (1.0f / 255.0f));
+                float inv_sa = 1.0f - sa;
+                float *p = dst_row + (size_t)c * 4u;
+                p[0] = lr * sa + p[0] * inv_sa;
+                p[1] = lg * sa + p[1] * inv_sa;
+                p[2] = lb_c * sa + p[2] * inv_sa;
+                p[3] = sa + p[3] * inv_sa;
+            }
+        }
+    }
+
+    size_t npx = (size_t)uw * (size_t)uh;
+    uint8_t *bgra = t->scratch_bgra;
+    for (size_t i = 0u; i < npx; i++) {
+        float dr = acc[i * 4u + 0u];
+        float dg = acc[i * 4u + 1u];
+        float db = acc[i * 4u + 2u];
+        float da = acc[i * 4u + 3u];
+        uint8_t a8 = (uint8_t)lroundf(fminf(fmaxf(da, 0.0f), 1.0f) * 255.0f);
+        uint8_t r8 = (uint8_t)lroundf(fminf(fmaxf(dr, 0.0f), 1.0f) * 255.0f);
+        uint8_t g8 = (uint8_t)lroundf(fminf(fmaxf(dg, 0.0f), 1.0f) * 255.0f);
+        uint8_t b8 = (uint8_t)lroundf(fminf(fmaxf(db, 0.0f), 1.0f) * 255.0f);
+        if (r8 > a8) r8 = a8;
+        if (g8 > a8) g8 = a8;
+        if (b8 > a8) b8 = a8;
+        bgra[i * 4u + 0u] = b8;
+        bgra[i * 4u + 1u] = g8;
+        bgra[i * 4u + 2u] = r8;
+        bgra[i * 4u + 3u] = a8;
+    }
+
+    *out_left = u_left;
+    *out_top = u_top;
+    *out_w = uw;
+    *out_h = uh;
+    return true;
+}
+
 static const GlyphEntry *raster_glyph(
     UiText *t, IDWriteFontFace *face, uint16_t face_id,
-    uint32_t em_q4, uint16_t gid, uint32_t subbin, bool is_icon
+    uint32_t em_q4, uint16_t gid, uint32_t subbin, bool is_icon, bool allow_color
 ) {
     if (!t || !face || face_id == 0u) return NULL;
-    // Key layout (64 bits): icon (1, bit 50) | face_id (16) | em_q4 (16) | gid (16) | subbin (2).
-    uint64_t key = ((uint64_t)(is_icon ? 1u : 0u) << 50) | ((uint64_t)face_id << 34) |
+    // Key layout (64 bits): no_color (1, bit 51) | icon (1, bit 50) | face_id (16) | em_q4 (16) | gid (16) | subbin (2).
+    uint64_t key = ((uint64_t)(allow_color ? 0u : 1u) << 51)
+                 | ((uint64_t)(is_icon ? 1u : 0u) << 50) | ((uint64_t)face_id << 34) |
                    ((uint64_t)(em_q4 & 0xFFFFu) << 18) |
                    ((uint64_t)gid << 2) | (uint64_t)(subbin & 3u);
     uint32_t home = (uint32_t)((key * 0x9E3779B97F4A7C15uLL) >> (64u - GLYPH_BITS));
@@ -1343,6 +1628,33 @@ static const GlyphEntry *raster_glyph(
         .isSideways = FALSE,
         .bidiLevel = 0u,
     };
+
+    if (allow_color && face_id_has_colr(t, face_id)) {
+        int32_t c_left = 0, c_top = 0;
+        uint32_t cw = 0u, ch = 0u;
+        if (raster_colr_run_bgra(t, &gr, (FLOAT)(subbin & 3u) * 0.25f, 0.0f, &c_left, &c_top, &cw, &ch)) {
+            uint32_t ax = 0u, ay = 0u;
+            if (!alloc_color_shelf(t, cw, ch, &ax, &ay)) return NULL;
+            for (uint32_t r = 0u; r < ch; r++) {
+                uint8_t *dst = t->atlas_color + ((size_t)(ay + r) * UI_ATLAS_DIM + ax) * 4u;
+                memcpy(dst, t->scratch_bgra + (size_t)r * cw * 4u, (size_t)cw * 4u);
+            }
+            t->has_color_text_glyphs = true;
+            *e = (GlyphEntry){
+                .key = key,
+                .x = (uint16_t)ax,
+                .y = (uint16_t)ay,
+                .w = (uint16_t)cw,
+                .h = (uint16_t)ch,
+                .bx = (int16_t)c_left,
+                .by = (int16_t)(-c_top),
+                .used = true,
+                .has_ct = false,
+                .is_color = true,
+            };
+            return e;
+        }
+    }
 
     IDWriteGlyphRunAnalysis *analysis = NULL;
     HRESULT hr = t->factory->lpVtbl->CreateGlyphRunAnalysis(
@@ -1747,9 +2059,21 @@ static uint32_t shape_utf16(
                     for (uint32_t gi = 0u; gi < ng; gi++) {
                         uint32_t cl = glyph_cl[gi] != UINT32_MAX ? glyph_cl[gi] : prev_cl;
                         prev_cl = cl;
+                        uint32_t cl_end = rstart + rlen;
+                        for (uint32_t gj = gi + 1u; gj < ng; gj++) {
+                            if (glyph_cl[gj] != UINT32_MAX && glyph_cl[gj] > cl) {
+                                cl_end = glyph_cl[gj];
+                                break;
+                            }
+                        }
+                        bool has_vs15 = false;
+                        for (uint32_t u = cl; u < cl_end && u < wlen; u++) {
+                            if (wstr[u] == 0xFE0Eu) { has_vs15 = true; break; }
+                        }
                         uint32_t cl_tagged = (cl & ~UI_CLUSTER_FLAGS)
                             | (wstr[cl] == L' ' ? UI_CLUSTER_SPACE : 0u)
-                            | ((run_is_symbol || cp_is_pua_icon(wstr, cl, wlen)) ? UI_CLUSTER_ICON : 0u);
+                            | ((run_is_symbol || cp_is_pua_icon(wstr, cl, wlen)) ? UI_CLUSTER_ICON : 0u)
+                            | (has_vs15 ? UI_CLUSTER_NO_COLOR : 0u);
                         t->shaped[out_n++] = (ShapedGlyph){
                             .face = run_face,
                             .face_id = run_face_id,
@@ -1906,12 +2230,12 @@ typedef struct EmitCtx {
 
 static void emit_glyph(
     UiText *t, EmitCtx *em, IDWriteFontFace *face, uint16_t face_id,
-    uint32_t em_q4, uint16_t gid, float gx, float base_px, float dy, bool is_icon
+    uint32_t em_q4, uint16_t gid, float gx, float base_px, float dy, bool is_icon, bool allow_color
 ) {
     if (em->n >= em->cap || !isfinite(gx) || !isfinite(base_px) || !isfinite(dy)) return;
     float fl = floorf(gx);
     uint32_t subbin = (uint32_t)floorf((gx - fl) * 4.0f) & 3u;
-    const GlyphEntry *e = raster_glyph(t, face, face_id, em_q4, gid, subbin, is_icon);
+    const GlyphEntry *e = raster_glyph(t, face, face_id, em_q4, gid, subbin, is_icon, allow_color);
     if (!e || e->w == 0u || e->h == 0u) return;
     float inv = 1.0f / (float)UI_ATLAS_DIM;
     uint32_t out_ix = em->n++;
@@ -1927,15 +2251,27 @@ static void emit_glyph(
     if (em->zoom != 1.0f || em->zoom_y != 1.0f) {
         g->pos = (blood_f32x2){ g->pos[0] * em->zoom, g->pos[1] * em->zoom_y };
     }
-    g->color = em->color;
+    if (e->is_color) {
+        float a = ui_f16_lane(&em->color, 3u);
+        g->color = ui_f16x4(0.0f, 0.0f, 0.0f, (a < 0.999f) ? -a : 0.0f);
+        g->clip_ix = em->clip_ix & 0x3FFFFFFFu; // bit 30 == 0: 1:1 nearest color glyph
+    } else {
+        g->color = em->color;
+        g->clip_ix = em->clip_ix;
+    }
     g->size = ui_f16x2(e->w * em->zoom, e->h * em->zoom_y);
     g->uv_pos = ui_f16x2((float)e->x * inv, (float)e->y * inv);
     g->uv_size = ui_f16x2((float)e->w * inv, (float)e->h * inv);
-    g->clip_ix = em->clip_ix;
+    if (t->color_mask && out_ix < t->color_mask_cap) {
+        uint32_t word = out_ix >> 5u;
+        uint32_t bit = 1u << (out_ix & 31u);
+        if (e->is_color) t->color_mask[word] |= bit;
+        else t->color_mask[word] &= ~bit;
+    }
     if (t->ct_mask && out_ix < t->ct_mask_cap) {
         uint32_t word = out_ix >> 5u;
         uint32_t bit = 1u << (out_ix & 31u);
-        bool ct_ok = t->cleartype && !is_icon && e->has_ct && em->zoom == 1.0f && em->zoom_y == 1.0f;
+        bool ct_ok = !e->is_color && t->cleartype && !is_icon && e->has_ct && em->zoom == 1.0f && em->zoom_y == 1.0f;
         if (ct_ok) t->ct_mask[word] |= bit;
         else t->ct_mask[word] &= ~bit;
     }
@@ -1946,8 +2282,219 @@ static void emit_range(UiText *t, EmitCtx *em, const ShapedGlyph *glyphs, uint32
     for (uint32_t i = i0; i < i1; i++) {
         const ShapedGlyph *g = &glyphs[i];
         bool is_icon = em->is_icon || ((g->u16_cluster & UI_CLUSTER_ICON) != 0u);
-        emit_glyph(t, em, g->face, g->face_id, g->em_q4, g->gid, pen + g->dx, base_px, g->dy, is_icon);
+        bool allow_color = !em->is_icon && ((g->u16_cluster & UI_CLUSTER_NO_COLOR) == 0u);
+        emit_glyph(t, em, g->face, g->face_id, g->em_q4, g->gid, pen + g->dx, base_px, g->dy, is_icon, allow_color);
         pen += g->adv;
+    }
+}
+
+static const FaceSlot *ensure_emoji_slot(UiText *t) {
+    if (!t) return NULL;
+    if (!t->emoji_slot_tried) {
+        t->emoji_slot_tried = true;
+        (void)resolve_family_in_collection(
+            t, t->sys_col, L"Segoe UI Emoji", DWRITE_FONT_WEIGHT_REGULAR, true, &t->emoji_slot
+        );
+    }
+    if (t->emoji_slot.set && t->emoji_slot.face) return &t->emoji_slot;
+    return (t->slots[0].set && t->slots[0].face) ? &t->slots[0] : NULL;
+}
+
+static ColorIconEntry *icon_cache_find(UiText *t, uint64_t key, uint32_t *insert_ix) {
+    *insert_ix = ICON_CACHE_CAP;
+    if (!t->icon_cache) {
+        t->icon_cache = calloc(ICON_CACHE_CAP, sizeof(ColorIconEntry));
+        if (!t->icon_cache) return NULL;
+    }
+    uint32_t mask = ICON_CACHE_CAP - 1u;
+    uint32_t home = (uint32_t)((key * 0x9E3779B97F4A7C15uLL) >> (64u - ICON_CACHE_BITS));
+    int32_t first_tomb = -1;
+    for (uint32_t p = 0u; p < 64u; p++) {
+        uint32_t ix = (home + p) & mask;
+        ColorIconEntry *e = &t->icon_cache[ix];
+        if (!e->used) { *insert_ix = ix; break; }
+        if (e->evicted) { if (first_tomb < 0) first_tomb = (int32_t)ix; continue; }
+        if (e->key == key) return e;
+    }
+    if (first_tomb >= 0) *insert_ix = (uint32_t)first_tomb;
+    return NULL;
+}
+
+static bool raster_emoji_cluster_into_scratch(
+    UiText *t, const FaceSlot *slot, const WCHAR *wstr, uint32_t wlen, float em_px,
+    uint32_t *out_w, uint32_t *out_h, bool *out_is_color
+) {
+    float tw = 0.0f;
+    uint32_t ng = shape_utf16(t, slot, slot->face, NULL, 0u, wstr, wlen, em_px, true, &tw, NULL, NULL);
+    if (ng == 0u) return false;
+    enum { MAX_EMOJI_GLYPHS = 64 };
+    if (ng > MAX_EMOJI_GLYPHS) ng = MAX_EMOJI_GLYPHS;
+    IDWriteFontFace *face = t->shaped[0].face;
+    if (!face) return false;
+    UINT16 gids[MAX_EMOJI_GLYPHS];
+    FLOAT advs[MAX_EMOJI_GLYPHS];
+    DWRITE_GLYPH_OFFSET offs[MAX_EMOJI_GLYPHS];
+    uint32_t run_n = 0u;
+    for (uint32_t i = 0u; i < ng && t->shaped[i].face == face; i++) {
+        gids[run_n] = t->shaped[i].gid;
+        advs[run_n] = t->shaped[i].adv;
+        offs[run_n] = (DWRITE_GLYPH_OFFSET){ .advanceOffset = t->shaped[i].dx, .ascenderOffset = t->shaped[i].dy };
+        run_n++;
+    }
+    if (run_n == 0u) return false;
+    DWRITE_GLYPH_RUN gr = {
+        .fontFace = face,
+        .fontEmSize = (float)t->shaped[0].em_q4 * 0.25f,
+        .glyphCount = run_n,
+        .glyphIndices = gids,
+        .glyphAdvances = advs,
+        .glyphOffsets = offs,
+        .isSideways = FALSE,
+        .bidiLevel = 0u,
+    };
+    int32_t left = 0, top = 0;
+    uint32_t uw = 0u, uh = 0u;
+    if (raster_colr_run_bgra(t, &gr, 0.0f, 0.0f, &left, &top, &uw, &uh)) {
+        *out_w = uw;
+        *out_h = uh;
+        *out_is_color = true;
+        return true;
+    }
+    // Monochrome fallback (e.g. regional indicator flags or text-presentation symbols).
+    IDWriteGlyphRunAnalysis *ga = NULL;
+    HRESULT hr = t->factory->lpVtbl->CreateGlyphRunAnalysis(
+        t->factory, &gr, NULL,
+        DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC,
+        DWRITE_MEASURING_MODE_NATURAL,
+        DWRITE_GRID_FIT_MODE_ENABLED,
+        DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+        0.0f, 0.0f, &ga
+    );
+    if (FAILED(hr) || !ga) return false;
+    RECT b = { 0, 0, 0, 0 };
+    hr = ga->lpVtbl->GetAlphaTextureBounds(ga, DWRITE_TEXTURE_ALIASED_1x1, &b);
+    int32_t bw = b.right - b.left, bh = b.bottom - b.top;
+    if (FAILED(hr) || bw <= 0 || bh <= 0 || (uint32_t)bw > GLYPH_MAX_PX || (uint32_t)bh > GLYPH_MAX_PX
+        || !ensure_color_atlas(t)) {
+        DW_RELEASE(ga);
+        return false;
+    }
+    uw = (uint32_t)bw;
+    uh = (uint32_t)bh;
+    hr = ga->lpVtbl->CreateAlphaTexture(ga, DWRITE_TEXTURE_ALIASED_1x1, &b, t->scratch, uw * uh);
+    DW_RELEASE(ga);
+    if (FAILED(hr)) return false;
+    size_t npx = (size_t)uw * (size_t)uh;
+    for (size_t i = 0u; i < npx; i++) {
+        uint8_t cov = t->scratch[i];
+        t->scratch_bgra[i * 4u + 0u] = cov;
+        t->scratch_bgra[i * 4u + 1u] = cov;
+        t->scratch_bgra[i * 4u + 2u] = cov;
+        t->scratch_bgra[i * 4u + 3u] = cov;
+    }
+    *out_w = uw;
+    *out_h = uh;
+    *out_is_color = false;
+    return true;
+}
+
+static const ColorIconEntry *lookup_or_raster_emoji_icon(
+    UiText *t, const uint8_t *utf8, uint32_t utf8_len, uint32_t side
+) {
+    if (!t || !utf8 || utf8_len == 0u || utf8_len > 4096u) return NULL;
+    uint64_t khash = hash_utf8_bytes(utf8, utf8_len);
+    uint64_t key = khash ^ ((uint64_t)side << 48) ^ ((uint64_t)utf8_len << 32);
+    if (key == 0uLL) key = 1uLL;
+    uint32_t insert_ix = ICON_CACHE_CAP;
+    ColorIconEntry *hit = icon_cache_find(t, key, &insert_ix);
+    if (hit) return hit;
+    if (insert_ix >= ICON_CACHE_CAP) {
+        t->color_atlas_full = true;
+        return NULL;
+    }
+    const FaceSlot *slot = ensure_emoji_slot(t);
+    if (!slot || !ensure_u16_scratch(t, utf8_len + 1u)) return NULL;
+    uint32_t wlen = 0u;
+    if (!utf8_to_utf16_buf(utf8, utf8_len, t->u16_buf, t->u16_cap, &wlen) || wlen == 0u) return NULL;
+
+    float em_px = (float)side * 0.88f;
+    uint32_t uw = 0u, uh = 0u;
+    bool is_color = false;
+    if (!raster_emoji_cluster_into_scratch(t, slot, t->u16_buf, wlen, em_px, &uw, &uh, &is_color)) {
+        return NULL;
+    }
+    uint32_t max_dim = side > 4u ? (side - 4u) : side;
+    if (uw > max_dim || uh > max_dim) {
+        float fit = fminf((float)max_dim / (float)uw, (float)max_dim / (float)uh);
+        float em2 = em_px * fit;
+        if (em2 >= 6.0f) {
+            uint32_t uw2 = 0u, uh2 = 0u;
+            bool ic2 = false;
+            if (raster_emoji_cluster_into_scratch(t, slot, t->u16_buf, wlen, em2, &uw2, &uh2, &ic2)) {
+                uw = uw2; uh = uh2; is_color = ic2;
+            }
+        }
+    }
+
+    uint32_t ax = 0u, ay = 0u;
+    if (!alloc_color_shelf(t, side, side, &ax, &ay)) return NULL;
+    for (uint32_t r = 0u; r < side; r++) {
+        memset(t->atlas_color + ((size_t)(ay + r) * UI_ATLAS_DIM + ax) * 4u, 0, (size_t)side * 4u);
+    }
+    uint32_t copy_w = uw < side ? uw : side;
+    uint32_t copy_h = uh < side ? uh : side;
+    uint32_t sx0 = uw > side ? (uw - side) / 2u : 0u;
+    uint32_t sy0 = uh > side ? (uh - side) / 2u : 0u;
+    uint32_t dx0 = side > uw ? (side - uw) / 2u : 0u;
+    uint32_t dy0 = side > uh ? (side - uh) / 2u : 0u;
+    for (uint32_t r = 0u; r < copy_h; r++) {
+        const uint8_t *src = t->scratch_bgra + ((size_t)(sy0 + r) * uw + sx0) * 4u;
+        uint8_t *dst = t->atlas_color + ((size_t)(ay + dy0 + r) * UI_ATLAS_DIM + (ax + dx0)) * 4u;
+        memcpy(dst, src, (size_t)copy_w * 4u);
+    }
+    t->icon_cache[insert_ix] = (ColorIconEntry){
+        .key = key,
+        .khash = khash,
+        .x = (uint16_t)ax,
+        .y = (uint16_t)ay,
+        .w = (uint16_t)side,
+        .h = (uint16_t)side,
+        .used = true,
+        .evicted = false,
+        .is_color = is_color,
+    };
+    return &t->icon_cache[insert_ix];
+}
+
+static void emit_emoji_icon(UiText *t, EmitCtx *em, const uint8_t *utf8, uint32_t utf8_len, const TextRun *tr) {
+    if (em->n >= em->cap) return;
+    float sc = t->scale;
+    float quad_w = fmaxf(0.0f, fminf(65504.0f, tr->rect[2] * sc));
+    float quad_h = fmaxf(0.0f, fminf(65504.0f, tr->rect[3] * sc));
+    if (!(quad_w > 0.5f) || !(quad_h > 0.5f)) return;
+    uint32_t side = (quad_w > 80.0f || quad_h > 80.0f) ? 128u : 80u;
+    const ColorIconEntry *e = lookup_or_raster_emoji_icon(t, utf8, utf8_len, side);
+    if (!e || e->w == 0u || e->h == 0u) return;
+
+    float inv = 1.0f / (float)UI_ATLAS_DIM;
+    uint32_t out_ix = em->n++;
+    GlyphInst *g = &em->out[out_ix];
+    g->pos = (blood_f32x2){ roundf(tr->rect[0] * sc + em->shift_x), roundf(tr->rect[1] * sc + em->shift_y) };
+    g->size = ui_f16x2(quad_w, quad_h);
+    g->uv_pos = ui_f16x2((float)e->x * inv, (float)e->y * inv);
+    g->uv_size = ui_f16x2((float)e->w * inv, (float)e->h * inv);
+    if (e->is_color) {
+        float a = ui_f16_lane(&em->color, 3u);
+        g->color = ui_f16x4(0.0f, 0.0f, 0.0f, (a < 0.999f) ? -a : 0.0f);
+    } else {
+        g->color = em->color;
+    }
+    g->clip_ix = (em->clip_ix & 0x3FFFFFFFu) | 0x40000000u; // bit 30 == 1: bilinear icon mode
+    if (t->color_mask && out_ix < t->color_mask_cap) {
+        t->color_mask[out_ix >> 5u] |= (1u << (out_ix & 31u));
+    }
+    if (t->ct_mask && out_ix < t->ct_mask_cap) {
+        t->ct_mask[out_ix >> 5u] &= ~(1u << (out_ix & 31u));
     }
 }
 
@@ -2007,7 +2554,7 @@ static void emit_line(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *utf
         float pen = ox;
         for (uint32_t i = 0u; i < keep; i++) pen += glyphs[i].adv;
         uint16_t ell_fid = (ell_face == slot->face) ? slot->face_id : intern_face(t, ell_face, NULL);
-        emit_glyph(t, em, ell_face, ell_fid, quantize_em_q4(em_px), ell_gid, pen, base, 0.0f, em->is_icon);
+        emit_glyph(t, em, ell_face, ell_fid, quantize_em_q4(em_px), ell_gid, pen, base, 0.0f, em->is_icon, false);
     }
 }
 
@@ -2178,6 +2725,10 @@ static uint32_t text_shape_impl(
             a
         );
 
+        if (tr->face == UI_FACE_EMOJI) {
+            emit_emoji_icon(t, &em, text_bytes + tr->byte_off, tr->byte_len, tr);
+            continue;
+        }
         uint32_t fslot = tr->face;
         if (fslot >= UI_FACE_SLOTS || !t->slots[fslot].set) fslot = 0u;
         if (!t->slots[fslot].set || !t->slots[fslot].face) continue;
@@ -2242,6 +2793,10 @@ void ui_text_mark_all_dirty(UiText *t) {
         t->ct_dirty_y0 = 0u;
         t->ct_dirty_y1 = ui_text_atlas_rgba_rows(t);
     }
+    if (t->atlas_color) {
+        t->color_dirty_y0 = 0u;
+        t->color_dirty_y1 = ui_text_atlas_color_rows(t);
+    }
 }
 
 void ui_text_mark_dirty_range(UiText *t, uint32_t y0, uint32_t y1) {
@@ -2302,6 +2857,72 @@ void ui_text_set_ct_mask(UiText *t, uint32_t *bits, uint32_t bit_cap) {
     if (!t) return;
     t->ct_mask = bits;
     t->ct_mask_cap = bits ? bit_cap : 0u;
+}
+
+const uint8_t *ui_text_atlas_color(const UiText *t) {
+    return t ? t->atlas_color : NULL;
+}
+
+uint32_t ui_text_atlas_color_rows(const UiText *t) {
+    return t ? (uint32_t)(t->atlas_color_bytes / ((size_t)UI_ATLAS_DIM * 4u)) : 0u;
+}
+
+uint64_t ui_text_atlas_color_epoch(const UiText *t) {
+    return t ? t->color_atlas_epoch : 0uLL;
+}
+
+bool ui_text_take_dirty_color(UiText *t, uint32_t *y0, uint32_t *y1) {
+    if (!t || !t->atlas_color || t->color_dirty_y1 <= t->color_dirty_y0) return false;
+    uint32_t rows = ui_text_atlas_color_rows(t);
+    uint32_t a = t->color_dirty_y0;
+    uint32_t b = t->color_dirty_y1 > rows ? rows : t->color_dirty_y1;
+    t->color_dirty_y0 = UI_ATLAS_DIM;
+    t->color_dirty_y1 = 0u;
+    if (b <= a) return false;
+    *y0 = a;
+    *y1 = b;
+    return true;
+}
+
+void ui_text_mark_dirty_color_range(UiText *t, uint32_t y0, uint32_t y1) {
+    if (!t || !t->atlas_color || y1 <= y0) return;
+    if (y1 > UI_ATLAS_DIM) y1 = UI_ATLAS_DIM;
+    if (y0 < t->color_dirty_y0) t->color_dirty_y0 = y0;
+    if (y1 > t->color_dirty_y1) t->color_dirty_y1 = y1;
+}
+
+void ui_text_set_color_mask(UiText *t, uint32_t *bits, uint32_t bit_cap) {
+    if (!t) return;
+    t->color_mask = bits;
+    t->color_mask_cap = bits ? bit_cap : 0u;
+}
+
+uint64_t ui_text_evict_icon(UiText *t, const uint8_t *key, uint64_t key_len) {
+    if (!t || key_len > 4096uLL || (key_len > 0uLL && !key)) return 0uLL;
+    if (!t->icon_cache) return 0uLL;
+    uint64_t evicted = 0uLL;
+    if (key_len == 0uLL) {
+        for (uint32_t i = 0u; i < ICON_CACHE_CAP; i++) {
+            if (t->icon_cache[i].used && !t->icon_cache[i].evicted) {
+                t->icon_cache[i].evicted = true;
+                t->icon_cache[i].khash = 0uLL;
+                evicted++;
+            }
+        }
+        if (t->atlas_color) t->color_atlas_full = true;
+        if (evicted > 0uLL) t->color_atlas_epoch++;
+        return evicted;
+    }
+    uint64_t khash = hash_utf8_bytes(key, (uint32_t)key_len);
+    for (uint32_t i = 0u; i < ICON_CACHE_CAP; i++) {
+        if (t->icon_cache[i].used && !t->icon_cache[i].evicted && t->icon_cache[i].khash == khash) {
+            t->icon_cache[i].evicted = true;
+            t->icon_cache[i].khash = 0uLL;
+            evicted++;
+        }
+    }
+    if (evicted > 0uLL) t->color_atlas_epoch++;
+    return evicted;
 }
 
 void ui_text_shape_stats(const UiText *t, uint64_t *hits, uint64_t *misses) {

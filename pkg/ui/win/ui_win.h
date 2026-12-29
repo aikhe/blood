@@ -13,11 +13,13 @@ extern "C" {
 #endif
 
 // TextRun.face slots 0..3 are system sans (regular/medium/semibold/bold), 4 mono, 5 light sans,
-// 6 tabular-digits mono, 7 internal Windows icon font (lowered IconRuns); UI_FACE_USER..UI_FACE_SLOTS-1 are app-registered faces.
+// 6 tabular-digits mono, 7 internal Windows icon font, 8 internal color emoji icon slot (lowered
+// IconRuns); UI_FACE_USER..UI_FACE_SLOTS-1 are app-registered faces.
 #define UI_FACE_MONO         4u
 #define UI_FACE_LIGHT        5u
 #define UI_FACE_TABULAR_MONO 6u
 #define UI_FACE_ICON         7u
+#define UI_FACE_EMOJI        8u
 #define UI_FACE_USER         16u
 #define UI_FACE_SLOTS        256u
 static inline uint32_t ui_win_sanitize_caller_face(uint32_t face) {
@@ -167,6 +169,18 @@ void           ui_text_mark_dirty_rgba_range(UiText *t, uint32_t y0, uint32_t y1
 // Optional caller-owned bitset (1 bit per emitted GlyphInst index) written by ui_text_shape* to
 // flag glyphs eligible for ClearType (non-icon, non-PUA/symbol/emoji, unzoomed, has 3x1 bitmap).
 void           ui_text_set_ct_mask(UiText *t, uint32_t *bits, uint32_t bit_cap);
+// Lazily allocated 2048xN BGRA8 sRGB-premultiplied color emoji & icon atlas (0 bytes until first
+// COLR/CPAL color glyph or UI_ICON_EMOJI is rasterized).
+const uint8_t *ui_text_atlas_color(const UiText *t);
+uint32_t       ui_text_atlas_color_rows(const UiText *t);
+uint64_t       ui_text_atlas_color_epoch(const UiText *t);
+bool           ui_text_take_dirty_color(UiText *t, uint32_t *y0, uint32_t *y1);
+void           ui_text_mark_dirty_color_range(UiText *t, uint32_t y0, uint32_t y1);
+// Optional caller-owned bitset (1 bit per emitted GlyphInst index) written by ui_text_shape* to
+// flag glyphs that sample the BGRA8 color atlas instead of the R8 grayscale atlas.
+void           ui_text_set_color_mask(UiText *t, uint32_t *bits, uint32_t bit_cap);
+// Evicts cached color emoji icon entries matching UTF-8 key (or all entries when key_len == 0).
+uint64_t       ui_text_evict_icon(UiText *t, const uint8_t *key, uint64_t key_len);
 float          ui_text_measure(
     UiText *t, float scale,
     const uint8_t *text, uint64_t text_len,
@@ -234,6 +248,7 @@ uint64_t ui_gpu_render(
 );
 bool     ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
 bool     ui_gpu_set_face_features(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len);
+uint64_t ui_gpu_evict_icon(UiGpu *g, const uint8_t *key, uint64_t key_len);
 uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h);
 void     ui_gpu_release_image(UiGpu *g, uint32_t image);
 bool     ui_gpu_upload_external_pixels(
@@ -287,6 +302,7 @@ uint64_t ui_gpu_debug_error_count(const UiGpu *g);
 // -----------------------------------------------------------------------------
 #define UI_CAP_WIN_BASE (       \
     UI_CAP_TRIS               | \
+    UI_CAP_ICONS              | \
     UI_CAP_HOTKEYS            | \
     UI_CAP_EXTERNAL_TEX       | \
     UI_CAP_UI_SCALE           | \
