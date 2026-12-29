@@ -1042,3 +1042,105 @@ GlyphCtFOut glyph_ct_fs(GlyphVOut inp) {
     outf.mask = float4(lin.a * boosted, 1.0);
     return outf;
 }
+
+// -----------------------------------------------------------------------------
+// BGRA8 color emoji & color icon pipeline (sRGB-premultiplied atlas bound on t7)
+// -----------------------------------------------------------------------------
+// draw_pad[0..15] carries the active BGRA8 color atlas height in rows (1..2048).
+// GlyphInst.clip_ix bit 30 selects bilinear icon sampling (UI_ICON_EMOJI) vs 1:1 nearest
+// color glyph sampling (inline COLR/CPAL TextRun glyphs).
+// GlyphInst.color.a > 0.001 tints an alpha-mask fallback (e.g. monochrome regional indicators);
+// color.a < -0.001 scales a full-color texel's opacity by -color.a; ~0 draws full color opaque.
+
+struct GlyphColorVOut {
+    float4 pos     : SV_Position;
+    float2 uv      : TEXCOORD0;
+    float2 pt      : TEXCOORD1;
+    nointerpolation float4 color   : TEXCOORD2;
+    nointerpolation uint   clip_ix : TEXCOORD3;
+    float2 cell    : TEXCOORD4;
+    nointerpolation float2 frac_px : TEXCOORD5;
+    nointerpolation float2 size    : TEXCOORD6;
+    nointerpolation float4 uv_rect : TEXCOORD7;
+};
+
+GlyphColorVOut glyph_color_vs(uint vid : SV_VertexID, uint inst_id : SV_InstanceID) {
+    uint iid = base_instance + inst_id;
+    GlyphInst g = glyphs[iid];
+    float2 o = unit_quad(vid);
+    bool is_icon = (g.clip_ix & 0x40000000u) != 0u;
+    float2 px0 = is_icon ? g.pos : floor(g.pos);
+    float2 frac_px = is_icon ? float2(0.0, 0.0) : (g.pos - px0);
+    float2 grow = is_icon ? float2(0.0, 0.0) : ceil(frac_px);
+    float2 sz = unpack_f16x2(g.size);
+    float2 uv0 = unpack_f16x2(g.uv_pos);
+    float2 uvs = unpack_f16x2(g.uv_size);
+    float ah = max((float)(draw_pad & 0xFFFFu), 1.0);
+    float y_scale = 2048.0 / ah;
+    uv0.y *= y_scale;
+    uvs.y *= y_scale;
+    GlyphColorVOut outv;
+    outv.cell = o * sz + o * grow;
+    outv.pt = (px0 + outv.cell) / max(scale, 1e-4);
+    outv.pos = to_ndc(outv.pt);
+    outv.uv = uv0 + o * uvs + o * grow * (uvs / max(sz, float2(1.0, 1.0)));
+    outv.color = unpack_f16x4(g.color);
+    outv.clip_ix = g.clip_ix;
+    outv.frac_px = frac_px;
+    outv.size = sz;
+    outv.uv_rect = float4(uv0, uvs);
+    return outv;
+}
+
+float4 glyph_color_fs(GlyphColorVOut inp) : SV_Target0 {
+    float clip_cov = 1.0;
+    bool is_icon = (inp.clip_ix & 0x40000000u) != 0u;
+    uint slot = inp.clip_ix & 0xFFFFu;
+    if (slot < clip_count) {
+        ClipRect cr = clips[slot];
+        float cc = clip_coverage(cr, inp.pt, 0.5 / max(scale, 1.0));
+        if (cc <= 0.0005) { discard; }
+        clip_cov = cc;
+        if (inp.clip_ix != 0xFFFFFFFFu) {
+            float4 box = cr.rect;
+            uint feather = (inp.clip_ix >> 16u) & 0x3FFFu;
+            if (feather != 0u) {
+                float edge = min(inp.pt.y - box.y, box.y + box.w - inp.pt.y);
+                clip_cov *= saturate(edge * (64.0 / (float)feather));
+                if (clip_cov <= 0.0005) { discard; }
+            }
+        }
+    }
+    float ah = max((float)(draw_pad & 0xFFFFu), 1.0);
+    float2 texel = 1.0 / float2(2048.0, ah);
+    float2 uv_min = inp.uv_rect.xy + 0.5 * texel;
+    float2 uv_max = max(uv_min, inp.uv_rect.xy + inp.uv_rect.zw - 0.5 * texel);
+    float4 tex;
+    if (is_icon) {
+        tex = image_tex.SampleLevel(image_samp, clamp(inp.uv, uv_min, uv_max), 0.0);
+    } else if (inp.frac_px.x > 0.0 || inp.frac_px.y > 0.0) {
+        float2 uv_step = inp.uv_rect.zw / max(inp.size, float2(1.0, 1.0));
+        float2 here = step(inp.cell, inp.size);
+        float2 back = step(float2(1.0, 1.0), inp.cell);
+        float4 c00 = image_tex.SampleLevel(atlas_samp, clamp(inp.uv, uv_min, uv_max), 0.0) * (here.x * here.y);
+        float4 c10 = image_tex.SampleLevel(atlas_samp, clamp(inp.uv - float2(uv_step.x, 0.0), uv_min, uv_max), 0.0) * (back.x * here.y);
+        float4 c01 = image_tex.SampleLevel(atlas_samp, clamp(inp.uv - float2(0.0, uv_step.y), uv_min, uv_max), 0.0) * (here.x * back.y);
+        float4 c11 = image_tex.SampleLevel(atlas_samp, clamp(inp.uv - uv_step, uv_min, uv_max), 0.0) * (back.x * back.y);
+        tex = lerp(lerp(c00, c10, inp.frac_px.x), lerp(c01, c11, inp.frac_px.x), inp.frac_px.y);
+    } else {
+        tex = image_tex.SampleLevel(atlas_samp, clamp(inp.uv, uv_min, uv_max), 0.0);
+    }
+    if (tex.a <= 0.002) { discard; }
+    float4 tint = inp.color;
+    if (tint.a > 0.001) {
+        float4 out_t = tint * (tex.a * clip_cov);
+        if (out_t.a <= 0.0005) { discard; }
+        return out_t;
+    }
+    float op = (tint.a < -0.001) ? -tint.a : 1.0;
+    float s = op * clip_cov;
+    if (tex.a * s <= 0.002) { discard; }
+    float3 sr = clamp(tex.rgb / tex.a, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+    float3 lin = float3(txb_srgb_decode(sr.r), txb_srgb_decode(sr.g), txb_srgb_decode(sr.b)) * tex.a;
+    return float4(lin, tex.a) * s;
+}

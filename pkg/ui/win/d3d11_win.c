@@ -82,6 +82,7 @@ typedef struct UiWinShared {
     UiPipe                   tri_ps;
     UiPipe                   glyph_ps;
     UiPipe                   glyph_ct_ps;
+    UiPipe                   glyph_color_ps;
     UiPipe                   stroke_ps;
     UiPipe                   image_ps;
     ID3D11BlendState        *blend_over;
@@ -171,6 +172,7 @@ static void shared_destroy(UiWinShared *s) {
     COM_RELEASE(s->blend_over);
     pipe_release(&s->image_ps);
     pipe_release(&s->stroke_ps);
+    pipe_release(&s->glyph_color_ps);
     pipe_release(&s->glyph_ct_ps);
     pipe_release(&s->glyph_ps);
     pipe_release(&s->tri_ps);
@@ -237,6 +239,7 @@ static bool shared_create_pipelines(UiWinShared *s) {
 #define PIPE(name, vs, ps) make_pipe(dev, ui_dxbc_##vs, sizeof(ui_dxbc_##vs), ui_dxbc_##ps, sizeof(ui_dxbc_##ps), &s->name)
     if (!PIPE(quad_ps, quad_vs, quad_fs) || !PIPE(vibrancy_ps, quad_vs, vibrancy_fs) || !PIPE(tri_ps, tri_vs, tri_fs)
         || !PIPE(glyph_ps, glyph_vs, glyph_fs) || !PIPE(glyph_ct_ps, glyph_ct_vs, glyph_ct_fs)
+        || !PIPE(glyph_color_ps, glyph_color_vs, glyph_color_fs)
         || !PIPE(stroke_ps, stroke_vs, stroke_fs) || !PIPE(image_ps, image_vs, image_fs)) {
         return false;
     }
@@ -484,6 +487,7 @@ typedef struct UiGlyphBand {
 typedef struct UiSavedFrame {
     bool        valid;
     bool        ct_ready;
+    bool        color_ready;
     uint32_t    ct_params;
     uint32_t    qn, base_q, ov_q;
     uint32_t    tn, base_t, ov_t;
@@ -538,6 +542,9 @@ struct UiGpu {
     ID3D11Texture2D            *atlas_ct_tex;
     ID3D11ShaderResourceView   *atlas_ct_srv; // t8 (lazy: NULL when ClearType is off)
     uint32_t                    atlas_ct_rows;
+    ID3D11Texture2D            *atlas_color_tex;
+    ID3D11ShaderResourceView   *atlas_color_srv; // t7 (lazy: NULL until first color emoji)
+    uint32_t                    atlas_color_rows;
     ID3D11Fence                *fence;
     uint64_t                    fence_next;
 
@@ -562,8 +569,10 @@ struct UiGpu {
     QuadInst                   *quads;
     TriInst                    *tris;
     GlyphInst                  *glyphs;
-    uint32_t                   *glyph_ct_bits; // Lazy bitset (NULL when ClearType is off)
+    uint32_t                   *glyph_ct_bits;    // Lazy bitset (NULL when ClearType is off)
     uint32_t                    glyph_ct_words;
+    uint32_t                   *glyph_color_bits; // Bitset flagging glyphs from atlas_color_tex
+    uint32_t                    glyph_color_words;
     ClipRect                   *clips;
     StrokeInst                 *strokes;
     ImageInst                  *imgs;
@@ -889,6 +898,9 @@ static void restore_tex_slots(UiGpu *g, TexSlot *slots, uint32_t n) {
 static void release_gpu_objects(UiGpu *g) {
     for (uint32_t i = 0u; i < MAX_IMAGES; i++) COM_RELEASE(g->images[i].srv);
     for (uint32_t i = 0u; i < UI_MAX_EXTERNAL; i++) COM_RELEASE(g->externals[i].srv);
+    COM_RELEASE(g->atlas_color_srv);
+    COM_RELEASE(g->atlas_color_tex);
+    g->atlas_color_rows = 0u;
     COM_RELEASE(g->atlas_ct_srv);
     COM_RELEASE(g->atlas_ct_tex);
     g->atlas_ct_rows = 0u;
@@ -990,6 +1002,50 @@ static void upload_atlas_ct_rows(UiGpu *g, uint32_t y0, uint32_t y1) {
     COM_RELEASE(tmp);
 }
 
+static bool fit_atlas_color(UiGpu *g) {
+    uint32_t need = ui_text_atlas_color_rows(g->text);
+    if (need == 0u) return true;
+    if (g->atlas_color_srv && need <= g->atlas_color_rows) return true;
+    uint32_t rows = g->atlas_color_rows > 0u ? g->atlas_color_rows : ATLAS_MIN_ROWS;
+    while (rows < need) rows *= 2u;
+    if (rows > UI_ATLAS_DIM) rows = UI_ATLAS_DIM;
+    ID3D11Device *dev = g->shared->device;
+    ID3D11ShaderResourceView *srv = NULL;
+    ID3D11Texture2D *tex = create_tex2d(dev, UI_ATLAS_DIM, rows, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, NULL);
+    if (tex) (void)ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)tex, NULL, &srv);
+    if (!srv) {
+        COM_RELEASE(tex);
+        return false;
+    }
+    COM_RELEASE(g->atlas_color_srv);
+    COM_RELEASE(g->atlas_color_tex);
+    g->atlas_color_tex = tex;
+    g->atlas_color_srv = srv;
+    g->atlas_color_rows = rows;
+    ui_text_mark_dirty_color_range(g->text, 0u, need);
+    return true;
+}
+
+static void upload_atlas_color_rows(UiGpu *g, uint32_t y0, uint32_t y1) {
+    if (!g->atlas_color_tex || !ui_text_atlas_color(g->text)) return;
+    ID3D11DeviceContext1 *ctx = g->shared->ctx;
+    ID3D11Resource *atlas = (ID3D11Resource *)g->atlas_color_tex;
+    const uint32_t row_bytes = UI_ATLAS_DIM * 4u;
+    const uint8_t *src = ui_text_atlas_color(g->text) + (size_t)y0 * row_bytes;
+    ID3D11Texture2D *tmp = create_tex2d(g->shared->device, UI_ATLAS_DIM, y1 - y0, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_USAGE_STAGING, 0u, NULL);
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (tmp && SUCCEEDED(ID3D11DeviceContext1_Map(ctx, (ID3D11Resource *)tmp, 0u, D3D11_MAP_WRITE, 0u, &m))) {
+        for (uint32_t y = 0u; y < y1 - y0; y++)
+            memcpy((uint8_t *)m.pData + (size_t)y * m.RowPitch, src + (size_t)y * row_bytes, row_bytes);
+        ID3D11DeviceContext1_Unmap(ctx, (ID3D11Resource *)tmp, 0u);
+        ID3D11DeviceContext1_CopySubresourceRegion(ctx, atlas, 0u, 0u, y0, 0u, (ID3D11Resource *)tmp, 0u, NULL);
+    } else {
+        D3D11_BOX box = { 0u, y0, 0u, UI_ATLAS_DIM, y1, 1u };
+        ID3D11DeviceContext1_UpdateSubresource(ctx, atlas, 0u, &box, src, row_bytes, 0u);
+    }
+    COM_RELEASE(tmp);
+}
+
 static bool create_gpu_objects(UiGpu *g) {
     ID3D11Device *dev = g->shared->device;
     g->dev_gen = g->shared->generation;
@@ -1065,6 +1121,7 @@ void ui_gpu_destroy(UiGpu *g) {
     free(g->strokes);
     free(g->imgs);
     free(g->clips);
+    free(g->glyph_color_bits);
     free(g->glyph_ct_bits);
     free(g->glyphs);
     free(g->tris);
@@ -1220,27 +1277,47 @@ static void draw_range(UiGpu *g, const UiPipe *pipe, uint32_t first, uint32_t co
     draw_range_pad(g, pipe, first, count, clip_cnt, img_flags, 0u);
 }
 
-static void draw_glyphs(UiGpu *g, uint32_t first, uint32_t count, uint32_t clip_cnt, bool use_ct, uint32_t ct_params) {
+static void draw_glyphs(
+    UiGpu *g, uint32_t first, uint32_t count, uint32_t clip_cnt,
+    bool use_ct, uint32_t ct_params, bool use_color
+) {
     if (count == 0u) return;
-    if (!use_ct || !g->atlas_ct_srv || !g->glyph_ct_bits) {
+    bool ct_ok = use_ct && g->atlas_ct_srv && g->glyph_ct_bits;
+    bool color_ok = use_color && g->atlas_color_srv && g->glyph_color_bits;
+    if (!ct_ok && !color_ok) {
         draw_range(g, &g->shared->glyph_ps, first, count, clip_cnt, 0u);
         return;
     }
     ID3D11DeviceContext1 *ctx = g->shared->ctx;
     uint32_t i = first, end = first + count;
     bool using_ct_blend = false;
+    bool bound_color = false;
     while (i < end) {
-        bool is_ct = glyph_ct_get(g->glyph_ct_bits, i);
+        uint32_t mode = (color_ok && glyph_ct_get(g->glyph_color_bits, i)) ? 2u
+                      : ((ct_ok && glyph_ct_get(g->glyph_ct_bits, i)) ? 1u : 0u);
         uint32_t j = i + 1u;
-        while (j < end && glyph_ct_get(g->glyph_ct_bits, j) == is_ct) j++;
-        if (is_ct != using_ct_blend) {
-            ID3D11DeviceContext1_OMSetBlendState(ctx, is_ct ? g->shared->blend_ct : g->shared->blend_over, NULL, UINT_MAX);
-            using_ct_blend = is_ct;
+        while (j < end) {
+            uint32_t m2 = (color_ok && glyph_ct_get(g->glyph_color_bits, j)) ? 2u
+                        : ((ct_ok && glyph_ct_get(g->glyph_ct_bits, j)) ? 1u : 0u);
+            if (m2 != mode) break;
+            j++;
         }
-        draw_range_pad(
-            g, is_ct ? &g->shared->glyph_ct_ps : &g->shared->glyph_ps,
-            i, j - i, clip_cnt, 0u, is_ct ? ct_params : 0u
-        );
+        bool want_ct = (mode == 1u);
+        if (want_ct != using_ct_blend) {
+            ID3D11DeviceContext1_OMSetBlendState(ctx, want_ct ? g->shared->blend_ct : g->shared->blend_over, NULL, UINT_MAX);
+            using_ct_blend = want_ct;
+        }
+        if (mode == 2u) {
+            if (!bound_color) {
+                ID3D11DeviceContext1_PSSetShaderResources(ctx, 7u, 1u, &g->atlas_color_srv);
+                bound_color = true;
+            }
+            draw_range_pad(g, &g->shared->glyph_color_ps, i, j - i, clip_cnt, 0u, g->atlas_color_rows);
+        } else if (mode == 1u) {
+            draw_range_pad(g, &g->shared->glyph_ct_ps, i, j - i, clip_cnt, 0u, ct_params);
+        } else {
+            draw_range(g, &g->shared->glyph_ps, i, j - i, clip_cnt, 0u);
+        }
         i = j;
     }
     if (using_ct_blend) {
@@ -1386,15 +1463,15 @@ static void draw_layer(
     const UiGlyphBand *ig_bands, uint32_t ig_band_n,
     uint32_t g_first, uint32_t g_count,
     const UiGlyphBand *g_bands, uint32_t g_band_n,
-    uint32_t clip_cnt, bool use_ct, uint32_t ct_params
+    uint32_t clip_cnt, bool use_ct, uint32_t ct_params, bool use_color
 ) {
     if (max_band == 0u) {
         draw_quads(g, q_first, q_count, clip_cnt);
         draw_simple(g, &g->shared->tri_ps, t_first, t_count, clip_cnt);
         draw_images(g, i_first, i_count, clip_cnt);
         draw_simple(g, &g->shared->stroke_ps, s_first, s_count, clip_cnt);
-        draw_glyphs(g, ig_first, ig_count, clip_cnt, false, 0u);
-        draw_glyphs(g, g_first, g_count, clip_cnt, use_ct, ct_params);
+        draw_glyphs(g, ig_first, ig_count, clip_cnt, false, 0u, use_color);
+        draw_glyphs(g, g_first, g_count, clip_cnt, use_ct, ct_params, use_color);
         return;
     }
     uint32_t qi = q_first, qe = q_first + q_count;
@@ -1424,11 +1501,11 @@ static void draw_layer(
             si = s_end;
         }
         if (igi < ig_band_n && ig_bands[igi].band == b) {
-            draw_glyphs(g, ig_bands[igi].first, ig_bands[igi].count, clip_cnt, false, 0u);
+            draw_glyphs(g, ig_bands[igi].first, ig_bands[igi].count, clip_cnt, false, 0u, use_color);
             igi++;
         }
         if (gi < g_band_n && g_bands[gi].band == b) {
-            draw_glyphs(g, g_bands[gi].first, g_bands[gi].count, clip_cnt, use_ct, ct_params);
+            draw_glyphs(g, g_bands[gi].first, g_bands[gi].count, clip_cnt, use_ct, ct_params, use_color);
             gi++;
         }
     }
@@ -1478,6 +1555,7 @@ static bool submit_frame(
 
     const UiSavedFrame *sf = &g->last_frame;
     if (sf->ct_ready && !fit_atlas_ct(g)) return false;
+    if (sf->color_ready && !fit_atlas_color(g)) return false;
     ID3D11DeviceContext1 *ctx = g->shared->ctx;
     AcquireSRWLockExclusive(&g->shared->ctx_lock);
     FrameUniforms u = {
@@ -1503,6 +1581,10 @@ static bool submit_frame(
     uint32_t cy0 = 0u, cy1 = 0u;
     if (sf->ct_ready && ui_text_take_dirty_rgba(g->text, &cy0, &cy1) && cy1 > cy0) {
         upload_atlas_ct_rows(g, cy0, cy1);
+    }
+    uint32_t ky0 = 0u, ky1 = 0u;
+    if (sf->color_ready && ui_text_take_dirty_color(g->text, &ky0, &ky1) && ky1 > ky0) {
+        upload_atlas_color_rows(g, ky0, ky1);
     }
 
     // Clear target: opaque theme backing in headless/HWND mode, transparent alpha=0 for DComp.
@@ -1558,13 +1640,13 @@ static bool submit_frame(
         g, sf->base_max_band, sf->base_mask,
         0u, sf->base_q, 0u, sf->base_t, 0u, sf->base_i, g->strokes, 0u, sf->base_s,
         sf->base_g + sf->ov_g, sf->base_ig, sf->base_ig_bands, sf->base_ig_band_n,
-        0u, sf->base_g, sf->base_g_bands, sf->base_g_band_n, sf->cn, sf->ct_ready, sf->ct_params
+        0u, sf->base_g, sf->base_g_bands, sf->base_g_band_n, sf->cn, sf->ct_ready, sf->ct_params, sf->color_ready
     );
     draw_layer(
         g, sf->ov_max_band, sf->ov_mask,
         sf->base_q, sf->ov_q, sf->base_t, sf->ov_t, sf->base_i, sf->ov_i, g->strokes, sf->base_s, sf->ov_s,
         sf->base_g + sf->ov_g + sf->base_ig, sf->ov_ig, sf->ov_ig_bands, sf->ov_ig_band_n,
-        sf->base_g, sf->ov_g, sf->ov_g_bands, sf->ov_g_band_n, sf->cn, false, 0u
+        sf->base_g, sf->ov_g, sf->ov_g_bands, sf->ov_g_band_n, sf->cn, false, 0u, sf->color_ready
     );
 
     HRESULT phr = S_OK;
@@ -1826,6 +1908,15 @@ uint64_t ui_gpu_render(
     }
     ui_text_set_cleartype(g->text, ct_want);
     ui_text_set_ct_mask(g->text, ct_want ? g->glyph_ct_bits : NULL, ct_want ? g->glyph_cap : 0u);
+    uint32_t need_color_words = (g->glyph_cap + 31u) / 32u;
+    if (need_color_words > g->glyph_color_words) {
+        uint32_t *nc = realloc(g->glyph_color_bits, (size_t)need_color_words * sizeof(uint32_t));
+        if (nc) {
+            g->glyph_color_bits = nc;
+            g->glyph_color_words = need_color_words;
+        }
+    }
+    ui_text_set_color_mask(g->text, g->glyph_color_bits, g->glyph_color_bits ? g->glyph_cap : 0u);
 
     // If the glyph atlas fills mid-frame, reset it once and re-shape this whole frame cleanly.
     uint32_t cn = fb_cn;
@@ -1835,6 +1926,9 @@ uint64_t ui_gpu_render(
     for (int pass = 0; pass < 2; pass++) {
         if (ct_want && g->glyph_ct_bits && g->glyph_ct_words > 0u) {
             memset(g->glyph_ct_bits, 0, (size_t)g->glyph_ct_words * sizeof(uint32_t));
+        }
+        if (g->glyph_color_bits && g->glyph_color_words > 0u) {
+            memset(g->glyph_color_bits, 0, (size_t)g->glyph_color_words * sizeof(uint32_t));
         }
         cn = fb_cn;
         sf->base_g_band_n = 0u;
@@ -1868,6 +1962,7 @@ uint64_t ui_gpu_render(
         break;
     }
     ui_text_set_ct_mask(g->text, NULL, 0u);
+    ui_text_set_color_mask(g->text, NULL, 0u);
     bool ct_ready = false;
     if (ct_want && g->glyph_ct_bits && ui_text_atlas_rgba(g->text) != NULL) {
         for (uint32_t i = 0u; i < base_g; i++) {
@@ -1881,8 +1976,16 @@ uint64_t ui_gpu_render(
         }
     }
     uint32_t gn = base_g + ov_g + base_ig + ov_ig;
+    bool color_ready = false;
+    if (g->glyph_color_bits && ui_text_atlas_color_rows(g->text) > 0u) {
+        uint32_t nwords = (gn + 31u) / 32u;
+        for (uint32_t w = 0u; w < nwords && w < g->glyph_color_words; w++) {
+            if (g->glyph_color_bits[w] != 0u) { color_ready = true; break; }
+        }
+    }
 
     sf->ct_ready = ct_ready;
+    sf->color_ready = color_ready;
     sf->ct_params = ct_ready ? ct_params : 0u;
     sf->qn = qn; sf->base_q = base_q; sf->ov_q = ov_q;
     sf->tn = tn; sf->base_t = base_t; sf->ov_t = ov_t;
@@ -1896,10 +1999,13 @@ uint64_t ui_gpu_render(
 
     // Without the tracker (out of memory or no ClearView) every frame is a full one.
     uint64_t dmg_seed = ui_damage_mix(
-        ui_damage_mix(ui_text_atlas_epoch(g->text), g->image_epoch),
+        ui_damage_mix(ui_text_atlas_epoch(g->text), ui_text_atlas_color_epoch(g->text)),
         ui_damage_mix(
-            ((uint64_t)g->width_pt << 32) | (uint64_t)g->height_pt,
-            ((uint64_t)(sf->ct_ready ? 1u : 0u) << 32) | (uint64_t)sf->ct_params
+            g->image_epoch,
+            ui_damage_mix(
+                ((uint64_t)g->width_pt << 32) | (uint64_t)g->height_pt,
+                ((uint64_t)(sf->ct_ready ? 1u : 0u) << 32) | (uint64_t)sf->ct_params
+            )
         )
     );
     bool tracked = !use_offscreen && g->shared->can_clear_view && ui_damage_begin(
@@ -1986,6 +2092,10 @@ bool ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t
 
 bool ui_gpu_set_face_features(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len) {
     return g ? ui_text_set_face_features(g->text, face, spec, spec_len) : false;
+}
+
+uint64_t ui_gpu_evict_icon(UiGpu *g, const uint8_t *key, uint64_t key_len) {
+    return g ? ui_text_evict_icon(g->text, key, key_len) : 0uLL;
 }
 
 uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h) {

@@ -211,6 +211,8 @@ for spec in \
     glyph_fs:ps_5_0 \
     glyph_ct_vs:vs_5_0 \
     glyph_ct_fs:ps_5_0 \
+    glyph_color_vs:vs_5_0 \
+    glyph_color_fs:ps_5_0 \
     stroke_vs:vs_5_0 \
     stroke_fs:ps_5_0 \
     image_vs:vs_5_0 \

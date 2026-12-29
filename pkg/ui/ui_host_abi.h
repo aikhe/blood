@@ -284,7 +284,7 @@
 // - blood_ui_gpu_fence: pending token or zero if complete; zero selects the most recent submission.
 // - blood_ui_watch_fd: registers a one-shot read-readiness watcher (macOS GCD dispatch source, Linux poll;
 //   returns 0 when unsupported, e.g. Windows, or on invalid host/fd/capacity).
-// - blood_ui_font_features: sets comma-separated OpenType features on face (0..255; empty clears); returns 1 on success, 0 on invalid syntax or when unsupported (Linux/Windows).
+// - blood_ui_font_features: sets comma-separated OpenType features on face (0..255; empty clears); returns 1 on success, 0 on invalid syntax or when unsupported (Linux).
 // - blood_ui_show_alert: presents a non-blocking native alert sheet attached to host (macOS NSAlert
 //   beginSheetModalForWindow:). title and confirm must be non-empty valid UTF-8 with no embedded NUL
 //   (title/message <= UI_ALERT_MAX_TEXT_BYTES, confirm/cancel <= UI_ALERT_MAX_BUTTON_BYTES; empty
