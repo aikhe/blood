@@ -10,7 +10,6 @@ priv const rn_CURSOR_KEY_BASE: u64 = 200_000u64
 priv const rn_IME_KEY_BASE: u64 = 300_000u64
 priv const rn_MIN_THUMB_H: f32 = 24.0
 priv const rn_BAR_WIDTH: f32 = 2.0
-priv const rn_UNDERLINE_THICKNESS: f32 = 2.0
 priv const rn_HOLLOW_BORDER_W: f32 = 1.5
 priv const rn_SAFE_CELL_W: f32 = 8.4
 priv const rn_SAFE_CELL_H: f32 = 18.0
@@ -108,19 +107,38 @@ priv fn rn_resolve_color(palette: vt.Palette, color: vt.Color, fallback: vt.Rgb)
     }
 }
 
+priv fn rn_palette_has_override(palette: vt.Palette, idx: u8) -> bool {
+    let i: u64 = idx.to_u64()
+    i < palette.overrides.len() && (palette.overrides[i] is .Some(_))
+}
+
 priv fn rn_resolve_run_colors(
     palette: vt.Palette,
     min_contrast: f32,
+    look: PaneLook,
+    skip_color0_bg: bool,
     style: vt.Style,
     base_fg: vt.Rgb,
     base_bg: vt.Rgb,
 ) -> (vt.Rgb, vt.Rgb) {
-    let fg0: vt.Rgb = rn_resolve_color(palette, style.fg(), base_fg)
+    let is_bold: bool = style.has_attr(vt.ATTR_BOLD)
+    let fg_color: vt.Color = match style.fg() {
+        .Indexed(i) if is_bold && look.bold_is_bright && i < 8u8 => .Indexed(i + 8u8),
+        other => other,
+    }
+    let fg0: vt.Rgb = rn_resolve_color(palette, fg_color, if is_bold { look.bold_color ?? base_fg } else { base_fg })
     let bg0: vt.Rgb = rn_resolve_color(palette, style.bg(), base_bg)
     let is_rev: bool = style.has_attr(vt.ATTR_REVERSE)
     let fg1: vt.Rgb = if is_rev { bg0 } else { fg0 }
-    let bg1: vt.Rgb = if is_rev { fg0 } else { bg0 }
-    let fg2: vt.Rgb = if style.has_attr(vt.ATTR_DIM) { srgb_dim_toward(fg1, bg1) } else { fg1 }
+    let eff_bg_color: vt.Color = if is_rev { style.fg() } else { style.bg() }
+    let bg1: vt.Rgb = if skip_color0_bg && (eff_bg_color is vt.Color.Indexed(0u8)) {
+        base_bg
+    } else if is_rev {
+        fg0
+    } else {
+        bg0
+    }
+    let fg2: vt.Rgb = if style.has_attr(vt.ATTR_DIM) { srgb_blend(fg1, bg1, look.faint_alpha) } else { fg1 }
     let fg3: vt.Rgb = if min_contrast > 1.0 {
         ensure_min_contrast(fg2, bg1, min_contrast)
     } else {
@@ -1645,8 +1663,12 @@ priv fn rn_emit_row<Msg>(
         }) { mut v =>
 
             // 1. Background RLE spans.
+            let skip_c0_bg: bool = state.color0_bg_default && !rn_palette_has_override(state.snap_palette, 0u8)
             for span in row.bg_spans {
                 if span.end_col > span.start_col && span.start_col < vis_cols {
+                    if skip_c0_bg && (span.color is vt.Color.Indexed(0u8)) {
+                        continue
+                    }
                     let s_end: u64 = if span.end_col > vis_cols { vis_cols } else { span.end_col }
                     let bg: vt.Rgb = rn_resolve_color(state.snap_palette, span.color, base_bg)
                     rn_paint_col_span(mut v, bidi, span.start_col, s_end, 0.0, ch, step_cw, srgb_to_ui(bg, 1.0))
@@ -1705,7 +1727,7 @@ priv fn rn_emit_row<Msg>(
                     block_cursor_col = .Some(cc)
                     let _ = v.paint_rect(ui.PaintRect {
                         at: ui.Rect.new(rn_vis_col(bidi, cc).to_f32() * step_cw, 0.0, step_cw, ch),
-                        fill: srgb_to_ui(eff_cursor, 1.0),
+                        fill: srgb_to_ui(eff_cursor, rn_clamp_alpha(state.look.cursor_alpha, 1.0, 1.0)),
                     })
                 }
             }
@@ -1718,7 +1740,7 @@ priv fn rn_emit_row<Msg>(
                     continue
                 }
                 let r_end: u64 = if run.end_col > vis_cols { vis_cols } else { run.end_col }
-                let (fg, _) = rn_resolve_run_colors(state.snap_palette, state.min_contrast, run.style, base_fg, base_bg)
+                let (fg, _) = rn_resolve_run_colors(state.snap_palette, state.min_contrast, state.look, skip_c0_bg, run.style, base_fg, base_bg)
                 if run.pinned {
                     rn_collect_pinned_cell_art(mut v, run, row_idx, vis_cols, step_cw, ch, fg, method, unmerged_ri, wide_pua, state.media, bidi, block_cursor_col, eff_cursor_text, sel_span, state.selection_fg_override, active, mut vec_prims)
                 }
@@ -1751,7 +1773,7 @@ priv fn rn_emit_row<Msg>(
                 if run.end_col <= run.start_col || run.start_col >= vis_cols || run.style.has_attr(vt.ATTR_HIDDEN) {
                     continue
                 }
-                let (fg, _) = rn_resolve_run_colors(state.snap_palette, state.min_contrast, run.style, base_fg, base_bg)
+                let (fg, _) = rn_resolve_run_colors(state.snap_palette, state.min_contrast, state.look, skip_c0_bg, run.style, base_fg, base_bg)
                 let font: ui.Font = rn_font_for_style(state, run.style, row_font_pt)
                 if run.pinned {
                     rn_emit_pinned_run(
@@ -1812,27 +1834,29 @@ priv fn rn_emit_row<Msg>(
                 let visible_now: bool = rn_cursor_visible_now(state, blink)
                 if cr == row_idx && cc < vis_cols && visible_now {
                     let cx: f32 = rn_vis_col(bidi, cc).to_f32() * step_cw
+                    let cursor_alpha: f32 = rn_clamp_alpha(state.look.cursor_alpha, 1.0, 1.0)
+                    let cursor_t: f32 = rn_safe_pos(state.look.cursor_thickness, rn_BAR_WIDTH)
                     if !state.focused {
                         v.col_ix(rn_CURSOR_KEY_BASE, ui.Box { w: .Fill, h: .Fixed { pt: ch } }) { mut v =>
                             let _ = v.paint_rect(ui.PaintRect {
                                 at: ui.Rect.new(cx, 0.0, step_cw, ch),
                                 fill: ui.Color.clear(),
                                 border_w: rn_HOLLOW_BORDER_W,
-                                border_color: srgb_to_ui(eff_cursor, 0.42),
+                                border_color: srgb_to_ui(eff_cursor, 0.42 * cursor_alpha),
                             })
                         }
                     } else if shape is vt.CursorShape.Underline {
                         v.col_ix(rn_CURSOR_KEY_BASE, ui.Box { w: .Fill, h: .Fixed { pt: ch } }) { mut v =>
                             let _ = v.paint_rect(ui.PaintRect {
-                                at: ui.Rect.new(cx, if ch > rn_UNDERLINE_THICKNESS { ch - rn_UNDERLINE_THICKNESS } else { 0.0 }, step_cw, rn_UNDERLINE_THICKNESS),
-                                fill: srgb_to_ui(eff_cursor, 1.0),
+                                at: ui.Rect.new(cx, std.f32.max(ch - cursor_t, 0.0), step_cw, std.f32.min(cursor_t, ch)),
+                                fill: srgb_to_ui(eff_cursor, cursor_alpha),
                             })
                         }
                     } else if shape is vt.CursorShape.Bar {
                         v.col_ix(rn_CURSOR_KEY_BASE, ui.Box { w: .Fill, h: .Fixed { pt: ch } }) { mut v =>
                             let _ = v.paint_rect(ui.PaintRect {
-                                at: ui.Rect.new(cx, 0.0, rn_BAR_WIDTH, ch),
-                                fill: srgb_to_ui(eff_cursor, 1.0),
+                                at: ui.Rect.new(cx, 0.0, std.f32.min(cursor_t, step_cw), ch),
+                                fill: srgb_to_ui(eff_cursor, cursor_alpha),
                             })
                         }
                     }
@@ -1974,7 +1998,8 @@ fn rn_collect_want_glyphs(state: PaneState, mut out: Vec<WantGlyphTex>) {
                 continue
             }
             let r_end: u64 = if run.end_col > vis_cols { vis_cols } else { run.end_col }
-            let (fg, _) = rn_resolve_run_colors(state.snap_palette, state.min_contrast, run.style, base_fg, base_bg)
+            let skip_c0_bg: bool = state.color0_bg_default && !rn_palette_has_override(state.snap_palette, 0u8)
+            let (fg, _) = rn_resolve_run_colors(state.snap_palette, state.min_contrast, state.look, skip_c0_bg, run.style, base_fg, base_bg)
             let n: u64 = run.text.len()
             let at: u64 = 0u64
             let cur_col: u64 = run.start_col
@@ -2241,7 +2266,8 @@ priv fn emit_prompt_gutter_marks<Msg>(
     padding_y: f32,
     cell_height: f32,
 ) {
-    if !(state.snap.screen is .Primary)
+    if !state.prompt_marks_enabled
+        || !(state.snap.screen is .Primary)
         || state.snap_prompts.is_empty()
         || rows == 0
         || !std.f32.is_finite(padding_x)
@@ -2403,7 +2429,10 @@ priv fn emit_scrollbar<Msg>(mut v: ui.View<Msg>, state: PaneState, padding_y: f3
     let dragging = state.drag is .Scrollbar
     let hovered = state.scrollbar is .Hovered
     let active = dragging || hovered
-    let fade_alpha: f32 = if find_open || active {
+    if state.look.scrollbar is .Never {
+        return
+    }
+    let fade_alpha: f32 = if find_open || active || (state.look.scrollbar is .Always) {
         1.0
     } else {
         match state.scrollbar {
@@ -2439,12 +2468,14 @@ priv fn emit_scrollbar<Msg>(mut v: ui.View<Msg>, state: PaneState, padding_y: f3
         }
         let _ = v.paint_rect(ui.PaintRect {
             at: ui.Rect.new(-SCROLLBAR_INSET_PT, geometry.thumb_top, width, geometry.thumb_height),
-            fill: srgb_to_ui(state.snap_theme.fg, thumb_alpha),
+            fill: srgb_to_ui(state.look.scrollbar_color ?? state.snap_theme.fg, thumb_alpha),
             radius,
             pin_x: .End,
             pin_y: .Start,
         })
-        emit_prompt_scrollbar_ticks(mut v, state.snap_prompts.view_of(), state.snap_theme, geometry, width, fade_alpha)
+        if state.prompt_marks_enabled {
+            emit_prompt_scrollbar_ticks(mut v, state.snap_prompts.view_of(), state.snap_theme, geometry, width, fade_alpha)
+        }
         if state.overlay is .Find(find_bar) && !find_bar.matches.is_empty() {
             emit_find_match_ticks(mut v, find_bar, state.snap_theme, geometry, width)
         }
@@ -3273,7 +3304,10 @@ pub fn view_pane<Msg>(state: PaneState, mut v: ui.View<Msg>) {
         // Terminal grid.
         v.col("term_grid", ui.Box {
             style: v.style(ui.Style {
-                pad: ui.Insets.xy(pad_x, pad_y),
+                pad: ui.Insets {
+                    left: pad_x, top: pad_y,
+                    right: rn_safe_nonneg(pad_x + state.metrics.pad_end_x), bottom: rn_safe_nonneg(pad_y + state.metrics.pad_end_y),
+                },
                 clip_children: true,
             }),
             w: .Fill,
@@ -3309,7 +3343,7 @@ pub fn view_pane<Msg>(state: PaneState, mut v: ui.View<Msg>) {
 
         emit_prompt_gutter_marks(mut v, state, rows, pad_x, pad_y, ch)
 
-        let link_preview: Option<(str, ui.Justify)> = if state.overlay is .SafePaste(_) {
+        let link_preview: Option<(str, ui.Justify)> = if !state.look.popups || (state.overlay is .SafePaste(_)) {
             .None
         } else if state.hover is .Some(hover) {
             let max_cells = link_preview_max_cells(grid_w, cw, font_size_pt)
@@ -3331,7 +3365,8 @@ pub fn view_pane<Msg>(state: PaneState, mut v: ui.View<Msg>) {
         if has_kitty_draws {
             // Demote foreground Kitty images out of the overlay pass while Find, SafePaste, the
             // hovered-link preview, or the unfocused-pane dim veil is active so they stay beneath them.
-            let allow_fg_overlay: bool = (state.overlay is .None) && (link_preview is .None) && dim_alpha == 0.0
+            let has_own_preview: bool = !state.look.popups && (state.hover is .Some(_))
+            let allow_fg_overlay: bool = (state.overlay is .None) && (link_preview is .None) && !has_own_preview && dim_alpha == 0.0
             rn_emit_kitty_layer(mut v, state, "term_kitty_fg", true, allow_fg_overlay, pad_x, pad_y, grid_w, grid_h)
         }
 
@@ -3340,7 +3375,7 @@ pub fn view_pane<Msg>(state: PaneState, mut v: ui.View<Msg>) {
         // Unfocused-split dim veil (rendered over grid/images/scrollbar, beneath overlays).
         if dim_alpha > 0.0 {
             let dim_st: ui.StyleId = v.style(ui.Style {
-                bg: .Some(srgb_to_ui(base_bg, perceptual_dim_alpha(dim_alpha, srgb_appearance(base_bg)))),
+                bg: .Some(srgb_to_ui(state.look.dim_color ?? base_bg, perceptual_dim_alpha(dim_alpha, srgb_appearance(base_bg)))),
             })
             v.col("term_dim", ui.Box.fill().with_style(dim_st)) { mut v =>
                 v.decorative()
@@ -3355,10 +3390,10 @@ pub fn view_pane<Msg>(state: PaneState, mut v: ui.View<Msg>) {
         let (pane_width, pane_height) = rn_pane_dims(state)
         match state.overlay {
             .None => {}
-            .Find(find_bar) => {
+            .Find(find_bar) => if state.look.popups {
                 emit_find_pill(mut v, state, find_bar, pane_width)
             }
-            .SafePaste(prompt) => {
+            .SafePaste(prompt) => if state.look.popups {
                 emit_safe_paste(mut v, state, prompt, pane_width, pane_height)
             }
         }
