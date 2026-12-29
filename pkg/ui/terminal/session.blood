@@ -3,7 +3,6 @@
 /// `tick` and drain the emitted `PaneAction` list.
 namespace ui.terminal
 
-priv const se_BLINK_PERIOD_NS: u64 = 530_000_000u64
 priv const se_BLINK_IDLE_STOP_NS: u64 = 60_000_000_000u64
 /// Maximum duration a DEC 2026 synchronized-output hold defers snapshot publication (1 s).
 pub const SYNC_HOLD_MAX_NS: u64 = 1_000_000_000u64
@@ -91,6 +90,38 @@ pub struct HoverLink {
 priv const SCROLLBAR_HOLD_NS: u64 = 900_000_000
 priv const SCROLLBAR_FADE_NS: u64 = 240_000_000
 priv const SCROLLBAR_FADE_STEP_NS: u64 = 16_000_000
+
+/// When the scrollbar shows: after scrolling and under the pointer, whenever there is history, or not at all.
+@derive(Copy, Eq, Hash, Show)
+pub enum ScrollbarMode {
+    Auto,
+    Always,
+    Never,
+}
+
+/// How a pane draws text, cursor and scrollbar, on top of its theme.
+@derive(Copy, Eq, Show)
+pub struct PaneLook {
+    /// Opacity of the cursor, 0 to 1.
+    pub cursor_alpha: f32 = 1.0,
+    /// Width of the bar cursor and height of the underline cursor, in points.
+    pub cursor_thickness: f32 = 2.0,
+    /// How long a blinking cursor stays on, and then off.
+    pub blink_period_ns: u64 = 530_000_000u64,
+    /// Color of bold text that has no color of its own.
+    pub bold_color: Option<vt.Rgb> = .None,
+    /// Shows bold text in ANSI colors 0 to 7 with the bright colors 8 to 15.
+    pub bold_is_bright: bool = false,
+    /// How much of faint text's color stays, 0 to 1. The rest comes from the background.
+    pub faint_alpha: f32 = 0.62,
+    pub scrollbar: ScrollbarMode = .Auto,
+    /// Color of the scrollbar. The text color when unset.
+    pub scrollbar_color: Option<vt.Rgb> = .None,
+    /// Color that `dim_alpha` fades the pane toward. The background when unset.
+    pub dim_color: Option<vt.Rgb> = .None,
+    /// Draws the find bar, link preview and paste question. Off when the app draws its own from the pane's state.
+    pub popups: bool = true,
+}
 
 /// Visibility phase of the overlay scrollbar when not actively dragged. Active thumb dragging lives
 /// on `DragState.Scrollbar` so host drag cancellation (`state.drag = .None`) cancels it uniformly.
@@ -208,7 +239,13 @@ pub struct PaneState {
     pub bg_alpha: f32 = 1.0,
     pub dim_alpha: f32 = 0.0,
     pub cursor_blink_enabled: bool = true,
+    pub look: PaneLook = PaneLook {},
     pub copy_on_select: bool = false,
+    /// Shows prompt status marks beside the text and on the scrollbar.
+    pub prompt_marks_enabled: bool = true,
+    /// Treats ANSI color 0 as the default terminal background (also when transparent),
+    /// while leaving color 0 as a foreground text color unchanged.
+    pub color0_bg_default: bool = false,
     /// When `true`, rows with RTL or Arabic-Indic scalars reorder visually via `vt.bidi_reorder_line`
     /// with `L4` bracket mirroring during rendering and pointer-column mapping (disabled by default
     /// so multi-pane TUIs and apps performing their own visual reordering remain untouched until
@@ -389,7 +426,7 @@ pub fn PaneState.with_scrollback(
 priv fn default_view_width(metrics: CellMetrics, cols: u64) -> f32 {
     let cell_width = rn_safe_pos(metrics.cell_w, rn_SAFE_CELL_W)
     let padding_x = rn_safe_nonneg(metrics.pad_x)
-    cols.to_f32() * cell_width + padding_x * 2.0
+    cols.to_f32() * cell_width + padding_x * 2.0 + metrics.pad_end_x
 }
 
 priv fn scrollbar_geometry_for_pane(state: PaneState) -> Option<ScrollbarGeometry> {
@@ -402,7 +439,7 @@ priv fn scrollbar_geometry_for_pane(state: PaneState) -> Option<ScrollbarGeometr
 }
 
 priv fn scrollbar_hit(state: PaneState, x_pt: f32, y_pt: f32) -> Option<ScrollbarGeometry> {
-    if (state.overlay is .SafePaste(_)) || !std.f32.is_finite(x_pt) || !std.f32.is_finite(y_pt) {
+    if (state.overlay is .SafePaste(_)) || !std.f32.is_finite(x_pt) || !std.f32.is_finite(y_pt) || (state.look.scrollbar is .Never) {
         return .None
     }
     let .Some(geometry) = scrollbar_geometry_for_pane(state) else {
@@ -520,7 +557,7 @@ priv fn step_scrollbar_fade(mut state: PaneState, now_ns: u64) {
 priv fn se_default_view_h(metrics: CellMetrics, rows: u64) -> f32 {
     let ch: f32 = if std.f32.is_finite(metrics.cell_h) && metrics.cell_h > 0.0 { metrics.cell_h } else { 18.0 }
     let py: f32 = if std.f32.is_finite(metrics.pad_y) && metrics.pad_y > 0.0 { metrics.pad_y } else { 0.0 }
-    rows.to_f32() * ch + py * 2.0
+    rows.to_f32() * ch + py * 2.0 + metrics.pad_end_y
 }
 
 priv fn se_clone_theme(t: Theme) -> Theme {
@@ -3445,7 +3482,7 @@ pub fn PaneState.handle_input(
             }
             if button is vt.MouseButton.Left {
                 let plain_click = !mods.shift && !mods.ctrl && !mods.alt && !mods.super_key
-                let scrollbar_visible = !(state.scrollbar is .Hidden) || (state.overlay is .Find(_))
+                let scrollbar_visible = !(state.scrollbar is .Hidden) || (state.look.scrollbar is .Always) || (state.overlay is .Find(_))
                 if plain_click && scrollbar_visible {
                     if scrollbar_hit(state, x_pt, y_pt) is .Some(geometry) {
                         let on_thumb = y_pt >= geometry.thumb_top && y_pt <= geometry.thumb_top + geometry.thumb_height
@@ -4282,7 +4319,7 @@ pub fn PaneState.tick(mut state: PaneState, now_ns: u64, mut actions: Vec<PaneAc
         true
     } else {
         let phase_elapsed: u64 = if now_ns >= state.blink_epoch_ns { now_ns - state.blink_epoch_ns } else { 0u64 }
-        ((phase_elapsed / se_BLINK_PERIOD_NS) % 2u64) == 0u64
+        ((phase_elapsed / std.num.max<u64>(state.look.blink_period_ns, 1u64)) % 2u64) == 0u64
     }
     if state.cursor_blink_on != want_on {
         state.cursor_blink_on = want_on
@@ -4419,11 +4456,12 @@ pub fn PaneState.next_tick_deadline_ns(state: PaneState, now_ns: u64) -> Option<
         }
     } else {
         let phase_elapsed: u64 = if now_ns >= state.blink_epoch_ns { now_ns - state.blink_epoch_ns } else { 0u64 }
-        let want_on: bool = ((phase_elapsed / se_BLINK_PERIOD_NS) % 2u64) == 0u64
+        let period_ns: u64 = std.num.max<u64>(state.look.blink_period_ns, 1u64)
+        let want_on: bool = ((phase_elapsed / period_ns) % 2u64) == 0u64
         if state.cursor_blink_on != want_on {
             best = se_min_opt_u64(best, now_ns)
         } else {
-            let step_ns: u64 = se_BLINK_PERIOD_NS - (phase_elapsed % se_BLINK_PERIOD_NS)
+            let step_ns: u64 = period_ns - (phase_elapsed % period_ns)
             let base_ns: u64 = if now_ns >= state.blink_epoch_ns { now_ns } else { state.blink_epoch_ns }
             let next_phase: u64 = se_sat_add_u64(base_ns, step_ns)
             let idle_stop: u64 = se_sat_add_u64(state.last_activity_ns, se_BLINK_IDLE_STOP_NS)

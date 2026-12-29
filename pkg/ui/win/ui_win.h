@@ -103,6 +103,13 @@ static inline blood_f16x4 ui_f16x4(float a, float b, float c, float d) {
     return out;
 }
 
+// Reads one binary16 lane without the compiler-rt call that _Float16 conversions need on Windows.
+static inline float ui_f16_lane(const void *vec, uint32_t lane) {
+    uint16_t b;
+    memcpy(&b, (const uint8_t *)vec + lane * 2u, 2u);
+    return ui_f16_bits_to_f32(b);
+}
+
 static inline float ui_win_srgb_to_lin(uint8_t c) {
     float s = (float)c / 255.0f;
     return s <= 0.04045f ? s / 12.92f : powf((s + 0.055f) / 1.055f, 2.4f);
@@ -117,7 +124,9 @@ UiText        *ui_text_create(float scale);
 void           ui_text_destroy(UiText *t);
 void           ui_text_set_scale(UiText *t, float scale);
 void           ui_text_begin_frame(UiText *t);
+bool           ui_text_atlas_full(const UiText *t);
 bool           ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
+bool           ui_text_set_face_features(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len);
 bool           ui_text_has_icon_face(const UiText *t);
 bool           ui_text_has_icon_glyph(const UiText *t, uint32_t codepoint);
 // Returns DWRITE_FONT_STYLE (0 normal, 1 oblique, 2 italic) for a registered slot, or UINT32_MAX if unset.
@@ -140,7 +149,9 @@ uint32_t       ui_text_shape_band(
 );
 bool           ui_text_take_dirty(UiText *t, uint32_t *y0, uint32_t *y1);
 const uint8_t *ui_text_atlas(const UiText *t);
-// Forces the entire atlas dirty (e.g., after D3D12 device-removed recovery rebuilds the GPU atlas).
+uint32_t       ui_text_atlas_rows(const UiText *t);
+uint64_t       ui_text_atlas_epoch(const UiText *t);
+// Forces the entire atlas dirty (e.g., after device-removed recovery rebuilds the GPU atlas).
 void           ui_text_mark_all_dirty(UiText *t);
 // Restores a dirty row span [y0, y1) when an atlas upload command list aborts before submission.
 void           ui_text_mark_dirty_range(UiText *t, uint32_t y0, uint32_t y1);
@@ -150,6 +161,7 @@ void           ui_text_set_cleartype(UiText *t, bool enabled);
 // Returns the RGBA8 companion atlas, or NULL (0 bytes allocated) until ClearType is enabled and
 // at least one non-icon ClearType glyph has been rasterized.
 const uint8_t *ui_text_atlas_rgba(const UiText *t);
+uint32_t       ui_text_atlas_rgba_rows(const UiText *t);
 bool           ui_text_take_dirty_rgba(UiText *t, uint32_t *y0, uint32_t *y1);
 void           ui_text_mark_dirty_rgba_range(UiText *t, uint32_t y0, uint32_t y1);
 // Optional caller-owned bitset (1 bit per emitted GlyphInst index) written by ui_text_shape* to
@@ -221,6 +233,7 @@ uint64_t ui_gpu_render(
     uint64_t flags
 );
 bool     ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
+bool     ui_gpu_set_face_features(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len);
 uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h);
 void     ui_gpu_release_image(UiGpu *g, uint32_t image);
 bool     ui_gpu_upload_external_pixels(
@@ -257,7 +270,11 @@ bool     ui_gpu_is_warp(const UiGpu *g);
 uint64_t ui_gpu_device_removed_count(const UiGpu *g);
 uint64_t ui_gpu_recover_backoff_us(const UiGpu *g);
 bool     ui_gpu_recover_device_removed(UiGpu *g);
-// Drains ID3D12InfoQueue (when BLOOD_UI_D3D12_DEBUG=1 is active), logs any messages to stderr,
+void    *ui_gpu_device_removed_handle(const UiGpu *g);
+bool     ui_gpu_needs_recovery(UiGpu *g, uint32_t *wait_ms_out);
+bool     ui_gpu_recover_and_redraw(UiGpu *g, bool *missed_frame_out);
+bool     ui_gpu_try_unocclude(UiGpu *g);
+// Drains ID3D11InfoQueue (when BLOOD_UI_D3D11_DEBUG=1 is active), logs any messages to stderr,
 // and returns the number of Error/Corruption/Warning messages observed.
 uint64_t ui_gpu_debug_error_count(const UiGpu *g);
 
@@ -266,13 +283,12 @@ uint64_t ui_gpu_debug_error_count(const UiGpu *g);
 // Windows capability mask & internal Win32 shell / UIA / IME / Clipboard hooks
 // (UI_CAP_GLASS is OR'd in at runtime by blood_ui_capabilities() on Windows 11 22H2+
 // when DWMWA_SYSTEMBACKDROP_TYPE accepts DWMSBT_TRANSIENTWINDOW; UI_CAP_QUAD_FROST
-// stays unset until D3D12 implements per-quad QUAD_FROST blur.)
+// stays unset until D3D11 implements per-quad QUAD_FROST blur.)
 // -----------------------------------------------------------------------------
 #define UI_CAP_WIN_BASE (       \
     UI_CAP_TRIS               | \
     UI_CAP_HOTKEYS            | \
     UI_CAP_EXTERNAL_TEX       | \
-    UI_CAP_SHADER_RELOAD      | \
     UI_CAP_UI_SCALE           | \
     UI_CAP_PANEL_ORIGIN       | \
     UI_CAP_LAYER_OVERLAY      | \

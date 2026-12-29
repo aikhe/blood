@@ -50,6 +50,24 @@ typedef enum DWRITE_FONT_SIMULATIONS {
     DWRITE_FONT_SIMULATIONS_OBLIQUE = 0x0002
 } DWRITE_FONT_SIMULATIONS;
 
+#define DWRITE_MAKE_OPENTYPE_TAG(a, b, c, d) ( \
+    ((UINT32)(UINT8)(d) << 24) | \
+    ((UINT32)(UINT8)(c) << 16) | \
+    ((UINT32)(UINT8)(b) << 8)  | \
+    ((UINT32)(UINT8)(a)))
+
+typedef struct DWRITE_FONT_FEATURE {
+    UINT32 nameTag;
+    UINT32 parameter;
+} DWRITE_FONT_FEATURE;
+_Static_assert(sizeof(DWRITE_FONT_FEATURE) == 8, "DWRITE_FONT_FEATURE size");
+
+typedef struct DWRITE_TYPOGRAPHIC_FEATURES {
+    DWRITE_FONT_FEATURE *features;
+    UINT32               featureCount;
+} DWRITE_TYPOGRAPHIC_FEATURES;
+_Static_assert(sizeof(DWRITE_TYPOGRAPHIC_FEATURES) == 16, "DWRITE_TYPOGRAPHIC_FEATURES size");
+
 // Matches Windows SDK <dwrite_3.h> DWRITE_FONT_AXIS_TAG (little-endian OpenType tag).
 typedef UINT32 DWRITE_FONT_AXIS_TAG;
 #define DWRITE_FONT_AXIS_TAG_WEIGHT       0x74686777u // DWRITE_MAKE_OPENTYPE_TAG('w','g','h','t')

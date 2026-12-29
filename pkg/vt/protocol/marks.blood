@@ -506,6 +506,56 @@ pub fn PromptMarks.evict_before(mut m: PromptMarks, evicted_rows: u64) {
     }
 }
 
+/// Drop prompt, input, and completed output marks in `[from_abs, from_col)..[to_abs, to_col)`.
+/// Unfinished output marks (`OSC 133;C`) stay so a running command that clears the screen keeps its
+/// output anchor. Keeps `head`, `mono`, `last_prompt_seq`, and `last_prompt_hint` consistent.
+pub fn PromptMarks.erase_prompts(
+    mut m: PromptMarks,
+    from_abs: u64,
+    from_col: u64,
+    to_abs: u64,
+    to_col: u64,
+) {
+    if m.count == 0u64 { return }
+    if from_abs > to_abs || (from_abs == to_abs && from_col >= to_col) { return }
+    let write: u64 = 0u64
+    let mono_ok: bool = true
+    let prev_seq: u64 = 0u64
+    let i: u64 = 0u64
+    while i < m.count {
+        let from: u64 = mk_phys(m, i)
+        let e: PromptMark = m.entries[from]
+        let s: u64 = m.seqs[from]
+        let in_range: bool =
+            (e.abs_row > from_abs || (e.abs_row == from_abs && e.col >= from_col))
+            && (e.abs_row < to_abs || (e.abs_row == to_abs && e.col < to_col))
+        let keep: bool = !in_range || (e.phase is .Output { exit_code: .None })
+        if keep {
+            if write > 0u64 && s <= prev_seq { mono_ok = false }
+            prev_seq = s
+            if s == m.last_prompt_seq { m.last_prompt_hint = write }
+            let to: u64 = mk_phys(m, write)
+            m.entries[to] = e
+            m.seqs[to] = s
+            m.exit_codes[to] = m.exit_codes[from]
+            write += 1u64
+        } else if s == m.last_prompt_seq {
+            m.last_prompt_seq = 0u64
+            m.last_prompt_hint = 0u64
+        }
+        i += 1u64
+    }
+    m.count = write
+    if write == 0u64 {
+        m.head = 0u64
+        m.mono = true
+        m.last_prompt_seq = 0u64
+        m.last_prompt_hint = 0u64
+    } else {
+        m.mono = mono_ok
+    }
+}
+
 /// Shift trailing marks with `abs_row >= from_abs` down by `n` rows in place (zero allocation),
 /// refreshing each shifted mark's `row_id` from `pages` and truncating any suffix that would
 /// reach or exceed `pages.total_rows`. Preserves `(abs_row, col, seq)` ordering and exits in O(1)
