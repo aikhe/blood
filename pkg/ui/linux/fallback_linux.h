@@ -30,16 +30,21 @@
 #define UI_FB_MISSING     0xFFFFu
 
 typedef struct {
-    bool       inited;
-    FcPattern *base;    // what the base fallback file covers
-    FcPattern *emoji;   // NULL when no installed font draws colour emoji
-    FcFontSet *sorted;  // made at the first character the base face lacks
-    bool       sort_tried;
+    bool        inited;
+    FT_Library  ft;
+    FcPattern  *base;        // what the base fallback file covers (loaded lazily)
+    bool        base_tried;
+    char        base_path[1024];
+    int         base_index;
+    FcPattern  *emoji;       // NULL when no installed font draws colour emoji (loaded lazily)
+    bool        emoji_tried;
+    FcFontSet  *sorted;      // made at the first character the base face lacks
+    bool        sort_tried;
     // Direct-mapped by character; slot 0 is a character no installed font has.
     struct { uint32_t cp; uint16_t slot; bool used; } cache[1u << UI_FB_CACHE_BITS];
     // The slot each byte of the text being shaped draws from.
-    uint16_t  *seg;
-    uint32_t   seg_cap;
+    uint16_t   *seg;
+    uint32_t    seg_cap;
 } UiFallback;
 
 static inline bool ui_fb_pattern_has(FcPattern *p, uint32_t cp) {
@@ -112,8 +117,25 @@ static inline FcFontSet *ui_fb_sort(const char *family) {
 }
 
 // The font the user's Fontconfig rules put first for "emoji", among those FreeType draws in colour.
-// The caller owns the pattern.
+// The caller owns the pattern. Tries a single FcFontMatch before falling back to a full FcFontSort.
 static inline FcPattern *ui_fb_find_emoji(FT_Library ft) {
+    FcPattern *pat = FcPatternBuild(NULL,
+        FC_FAMILY, FcTypeString, (const FcChar8 *)"emoji",
+        FC_COLOR, FcTypeBool, FcTrue,
+        (char *)NULL);
+    if (pat) {
+        FcConfigSubstitute(NULL, pat, FcMatchPattern);
+        FcDefaultSubstitute(pat);
+        FcResult res = FcResultNoMatch;
+        FcPattern *m = FcFontMatch(NULL, pat, &res);
+        FcPatternDestroy(pat);
+        if (res == FcResultMatch && m != NULL) {
+            if (ui_fb_pattern_bool(m, FC_COLOR) && ui_fb_draws_emoji(ft, m)) {
+                return m;
+            }
+            FcPatternDestroy(m);
+        }
+    }
     FcFontSet *set = ui_fb_sort("emoji");
     FcPattern *found = NULL;
     for (int i = 0; set && i < set->nfont && !found; i++) {
@@ -128,9 +150,42 @@ static inline FcPattern *ui_fb_find_emoji(FT_Library ft) {
 static inline void ui_fb_init(UiFallback *fb, FT_Library ft, const char *base_path, int base_index) {
     memset(fb, 0, sizeof(*fb));
     fb->inited = true;
-    int faces = 0;
-    if (base_path) fb->base = FcFreeTypeQuery((const FcChar8 *)base_path, (unsigned int)base_index, NULL, &faces);
-    fb->emoji = ui_fb_find_emoji(ft);
+    fb->ft = ft;
+    if (base_path && base_path[0] != '\0') {
+        size_t n = strlen(base_path);
+        if (n < sizeof(fb->base_path)) {
+            memcpy(fb->base_path, base_path, n + 1u);
+            fb->base_index = base_index;
+        }
+    }
+}
+
+static inline FcPattern *ui_fb_ensure_base(UiFallback *fb) {
+    if (!fb || !fb->inited) return NULL;
+    if (!fb->base_tried) {
+        fb->base_tried = true;
+        if (fb->base_path[0] == '\0') {
+            if (!ui_fc_find_family("DejaVu Sans", FC_WEIGHT_REGULAR, true,
+                                   fb->base_path, sizeof(fb->base_path), &fb->base_index, NULL)) {
+                (void)ui_fc_find_family("Noto Sans", FC_WEIGHT_REGULAR, true,
+                                        fb->base_path, sizeof(fb->base_path), &fb->base_index, NULL);
+            }
+        }
+        if (fb->base_path[0] != '\0') {
+            int faces = 0;
+            fb->base = FcFreeTypeQuery((const FcChar8 *)fb->base_path, (unsigned int)fb->base_index, NULL, &faces);
+        }
+    }
+    return fb->base;
+}
+
+static inline FcPattern *ui_fb_ensure_emoji(UiFallback *fb) {
+    if (!fb || !fb->inited) return NULL;
+    if (!fb->emoji_tried) {
+        fb->emoji_tried = true;
+        if (fb->ft) fb->emoji = ui_fb_find_emoji(fb->ft);
+    }
+    return fb->emoji;
 }
 
 static inline void ui_fb_done(UiFallback *fb) {
@@ -167,7 +222,7 @@ static inline uint16_t ui_fb_slot(UiFallback *fb, uint32_t cp) {
     uint32_t ix = (cp * 0x9E3779B1u) >> (32u - UI_FB_CACHE_BITS);
     if (fb->cache[ix].used && fb->cache[ix].cp == cp) return fb->cache[ix].slot;
     uint32_t slot = 0u;
-    if (ui_fb_pattern_has(fb->base, cp)) {
+    if (ui_fb_pattern_has(ui_fb_ensure_base(fb), cp)) {
         slot = UI_FB_BASE_SLOT;
     } else {
         if (!fb->sort_tried) {
@@ -183,7 +238,7 @@ static inline uint16_t ui_fb_slot(UiFallback *fb, uint32_t cp) {
             }
         }
         // Colour only when nothing else has it: a character that is not an emoji takes the text's ink.
-        if (slot == 0u && ui_fb_pattern_has(fb->emoji, cp)) slot = UI_FB_EMOJI_SLOT;
+        if (slot == 0u && ui_fb_pattern_has(ui_fb_ensure_emoji(fb), cp)) slot = UI_FB_EMOJI_SLOT;
     }
     fb->cache[ix].cp = cp;
     fb->cache[ix].slot = (uint16_t)slot;
@@ -335,7 +390,10 @@ static inline const uint16_t *ui_fb_segment(
     for (unsigned int i = 0; i < count && !missing; i++) {
         missing = info[i].codepoint == 0u && info[i].cluster < len && s[info[i].cluster] >= 0x20u;
     }
-    if (!missing && !(fb->emoji && ui_fb_may_have_emoji(s, len))) return NULL;
+    bool may_emoji = ui_fb_may_have_emoji(s, len);
+    if (!missing && !may_emoji) return NULL;
+    FcPattern *emoji = may_emoji ? ui_fb_ensure_emoji(fb) : NULL;
+    if (!missing && !emoji) return NULL;
     if (len > fb->seg_cap) {
         uint16_t *grown = realloc(fb->seg, (size_t)len * sizeof(uint16_t));
         if (!grown) return NULL;
@@ -352,7 +410,7 @@ static inline const uint16_t *ui_fb_segment(
         bool is_emoji = false;
         hi = ui_fb_cluster_end(s, len, lo, &is_emoji);
         uint32_t first = ui_utf8_scalar_at(s, len, lo);
-        if (is_emoji && ui_fb_pattern_has(fb->emoji, first)) {
+        if (is_emoji && emoji && ui_fb_pattern_has(emoji, first)) {
             ui_fb_fill(seg, lo, hi, (uint16_t)UI_FB_EMOJI_SLOT);
             any = true;
             continue;

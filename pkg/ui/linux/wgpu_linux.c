@@ -43,13 +43,15 @@ UI_LINUX_DEP_LIB("wgpu_native");
 #include "../ui_clips.h"
 
 // Instances each buffer starts with; reserve_instances grows it for a larger frame.
-#define INITIAL_QUADS   4096u
-#define INITIAL_TRIS    4096u
-#define INITIAL_STROKES 4096u
+#define INITIAL_QUADS   512u
+#define INITIAL_TRIS    64u
+#define INITIAL_STROKES 64u
+#define INITIAL_GLYPHS  2048u
 #define MAX_GLYPHS      32768u
+#define INITIAL_CLIPS   256u
 #define MAX_CLIPS       16384u
 _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLIP_CAP");
-#define INITIAL_IMAGE_INSTS 1024u
+#define INITIAL_IMAGE_INSTS 64u
 // Image ids are 1..MAX_IMAGES; 0 names none.
 #define MAX_IMAGES      256u
 
@@ -131,7 +133,7 @@ struct UiGpu {
     WGPUBuffer          readback_buf;
     uint64_t            readback_cap;
     // Instances that fit each buffer and its CPU copy, and the largest storage buffer a shader may read.
-    uint32_t            quad_cap, tri_cap, stroke_cap, image_cap;
+    uint32_t            quad_cap, tri_cap, stroke_cap, image_cap, glyph_cap, clip_cap;
     uint64_t            max_storage;
     // The largest buffer the device makes.
     uint64_t            max_buffer;
@@ -142,6 +144,7 @@ struct UiGpu {
     // The swapchain's own format, and the sRGB format the pipelines draw through views of it.
     WGPUTextureFormat   surface_fmt;
     WGPUTextureFormat   view_fmt;
+    WGPUPresentMode     present_mode;
     WGPUCompositeAlphaMode alpha_mode;
     WGPUCompositeAlphaMode panel_alpha_mode;
     bool                surface_ok;
@@ -354,6 +357,19 @@ static void choose_surface_format(UiGpu *g, UiSurfaceKind kind) {
             g->panel_alpha_mode = mode;
         }
     }
+    // Prefer low-latency Mailbox; on Wayland (where compositors prevent tearing), fall back to
+    // Immediate before Fifo so keystrokes never queue behind FIFO swapchain backpressure.
+    g->present_mode = WGPUPresentMode_Fifo;
+    bool has_mailbox = false, has_immediate = false;
+    for (size_t i = 0; i < caps.presentModeCount; i++) {
+        if (caps.presentModes[i] == WGPUPresentMode_Mailbox) has_mailbox = true;
+        else if (caps.presentModes[i] == WGPUPresentMode_Immediate) has_immediate = true;
+    }
+    if (has_mailbox) {
+        g->present_mode = WGPUPresentMode_Mailbox;
+    } else if (kind == UI_SURFACE_WAYLAND && has_immediate) {
+        g->present_mode = WGPUPresentMode_Immediate;
+    }
     wgpuSurfaceCapabilitiesFreeMembers(caps);
 }
 
@@ -473,7 +489,12 @@ static bool configure_targets(UiGpu *g) {
     }
     if (g->surface_ok && g->px_w == pw && g->px_h == ph) return true;
     if (probe_device_lost(g)) return false;
+    WGPUSurfaceConfigurationExtras cfg_extras;
+    memset(&cfg_extras, 0, sizeof(cfg_extras));
+    cfg_extras.chain.sType = (WGPUSType)WGPUSType_SurfaceConfigurationExtras;
+    cfg_extras.desiredMaximumFrameLatency = 1u;
     WGPUSurfaceConfiguration cfg = WGPU_SURFACE_CONFIGURATION_INIT;
+    cfg.nextInChain = &cfg_extras.chain;
     cfg.device = g->device;
     cfg.format = g->surface_fmt;
     cfg.usage = WGPUTextureUsage_RenderAttachment;
@@ -482,7 +503,7 @@ static bool configure_targets(UiGpu *g) {
     cfg.viewFormatCount = g->view_fmt != g->surface_fmt ? 1 : 0;
     cfg.viewFormats = &g->view_fmt;
     cfg.alphaMode = g->alpha_mode;
-    cfg.presentMode = WGPUPresentMode_Fifo;
+    cfg.presentMode = g->present_mode;
     wgpuSurfaceConfigure(g->surface, &cfg);
     g->px_w = pw; g->px_h = ph;
     g->surface_ok = true;
@@ -535,17 +556,44 @@ static bool make_pipelines(UiGpu *g) {
     g->image_pl = wgpuDeviceCreatePipelineLayout(g->device, &pld);
     if (!g->frame_pl || !g->image_pl) return false;
 
-    WGPUBlendState vib_blend = {
-        .color = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_Zero, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
-        .alpha = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_Zero, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
-    };
+    // Eagerly compile only the two pipelines needed by the first frame; defer vibrancy, triangle,
+    // stroke, and image pipelines until a scene actually draws those primitives.
     g->quad_pso = make_pso(g, g->frame_pl, "quad_vs", "quad_fs");
-    g->vibrancy_pso = make_pso_with_blend(g, g->frame_pl, "quad_vs", "vibrancy_fs", vib_blend);
     g->glyph_pso = make_pso(g, g->frame_pl, "glyph_vs", "glyph_fs");
-    g->tri_pso = make_pso(g, g->frame_pl, "tri_vs", "tri_fs");
-    g->stroke_pso = make_pso(g, g->frame_pl, "stroke_vs", "stroke_fs");
-    g->image_pso = make_pso(g, g->image_pl, "image_vs", "image_fs");
-    return g->tri_pso && g->quad_pso && g->vibrancy_pso && g->glyph_pso && g->stroke_pso && g->image_pso;
+    return g->quad_pso && g->glyph_pso;
+}
+
+static WGPURenderPipeline make_pso_checked(UiGpu *g, WGPUPipelineLayout pl, const char *vs, const char *fs, const WGPUBlendState *custom_blend) {
+    bool failed = false;
+    push_scopes(g);
+    WGPURenderPipeline pso = custom_blend
+        ? make_pso_with_blend(g, pl, vs, fs, *custom_blend)
+        : make_pso(g, pl, vs, fs);
+    pop_scopes(g, &failed);
+    if (failed || is_device_lost(g)) {
+        if (pso) wgpuRenderPipelineRelease(pso);
+        return NULL;
+    }
+    return pso;
+}
+
+static void ensure_optional_pipelines(UiGpu *g, bool need_vib, bool need_tri, bool need_stroke, bool need_img) {
+    if (need_vib && !g->vibrancy_pso) {
+        WGPUBlendState vib_blend = {
+            .color = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_Zero, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
+            .alpha = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_Zero, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
+        };
+        g->vibrancy_pso = make_pso_checked(g, g->frame_pl, "quad_vs", "vibrancy_fs", &vib_blend);
+    }
+    if (need_tri && !g->tri_pso) {
+        g->tri_pso = make_pso_checked(g, g->frame_pl, "tri_vs", "tri_fs", NULL);
+    }
+    if (need_stroke && !g->stroke_pso) {
+        g->stroke_pso = make_pso_checked(g, g->frame_pl, "stroke_vs", "stroke_fs", NULL);
+    }
+    if (need_img && !g->image_pso) {
+        g->image_pso = make_pso_checked(g, g->image_pl, "image_vs", "image_fs", NULL);
+    }
 }
 
 static WGPUBindGroup make_frame_group(UiGpu *g) {
@@ -725,6 +773,38 @@ static bool grow_color_atlas(UiGpu *g) {
     return true;
 }
 
+// Grows a GPU-only storage buffer whose CPU backing is already sized to `hard_cap`.
+static bool reserve_gpu_storage(UiGpu *g, WGPUBuffer *buf, uint32_t *cap, uint32_t need, uint32_t hard_cap, size_t stride) {
+    if (need <= *cap) return true;
+    uint64_t limit = g->max_storage / stride;
+    if (limit > hard_cap) limit = hard_cap;
+    uint64_t next = *cap;
+    while (next < need && next < limit) next *= 2u;
+    if (next > limit) next = limit;
+    if (next <= *cap) return false;
+    bool failed = false;
+    push_scopes(g);
+    WGPUBuffer old = *buf;
+    WGPUBuffer grown = make_buffer(g, WGPUBufferUsage_Storage, next * stride);
+    WGPUBindGroup group = NULL;
+    if (grown) {
+        *buf = grown;
+        group = make_frame_group(g);
+    }
+    pop_scopes(g, &failed);
+    if (failed || !group) {
+        *buf = old;
+        if (group) wgpuBindGroupRelease(group);
+        if (grown) wgpuBufferRelease(grown);
+        return false;
+    }
+    wgpuBindGroupRelease(g->frame_bg);
+    g->frame_bg = group;
+    wgpuBufferRelease(old);
+    *cap = (uint32_t)next;
+    return true;
+}
+
 static bool make_resources(UiGpu *g) {
     WGPULimits lim = WGPU_LIMITS_INIT;
     if (wgpuDeviceGetLimits(g->device, &lim) != WGPUStatus_Success) return false;
@@ -736,10 +816,12 @@ static bool make_resources(UiGpu *g) {
     g->tri_cap = INITIAL_TRIS;
     g->stroke_cap = INITIAL_STROKES;
     g->image_cap = INITIAL_IMAGE_INSTS;
+    g->glyph_cap = INITIAL_GLYPHS;
+    g->clip_cap = INITIAL_CLIPS;
     g->uni_buf = make_buffer(g, WGPUBufferUsage_Uniform, sizeof(FrameUniforms));
     g->quad_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)INITIAL_QUADS * sizeof(QuadInst));
-    g->glyph_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)MAX_GLYPHS * sizeof(GlyphInst));
-    g->clip_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)MAX_CLIPS * sizeof(ClipRect));
+    g->glyph_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)INITIAL_GLYPHS * sizeof(GlyphInst));
+    g->clip_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)INITIAL_CLIPS * sizeof(ClipRect));
     g->tri_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)INITIAL_TRIS * sizeof(TriInst));
     g->stroke_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)INITIAL_STROKES * sizeof(StrokeInst));
     g->image_buf = make_buffer(
@@ -771,8 +853,7 @@ static bool make_resources(UiGpu *g) {
     g->quads = calloc(INITIAL_QUADS, sizeof(QuadInst));
     g->glyphs = calloc(MAX_GLYPHS, sizeof(GlyphInst));
     g->clips = calloc(MAX_CLIPS, sizeof(ClipRect));
-    g->imgs = calloc(INITIAL_IMAGE_INSTS, sizeof(ImageInst));
-    return g->frame_bg && g->quads && g->glyphs && g->clips && g->imgs;
+    return g->frame_bg && g->quads && g->glyphs && g->clips;
 }
 
 // Every window shares one instance, released with the last of them: NVIDIA's Vulkan driver (620.73.04)
@@ -781,11 +862,24 @@ static pthread_mutex_t g_instance_mu = PTHREAD_MUTEX_INITIALIZER;
 static WGPUInstance    g_instance;
 static uint32_t        g_instance_refs;
 
+static WGPUInstance create_instance_with_backends(WGPUInstanceBackend backends) {
+    WGPUInstanceExtras extras;
+    memset(&extras, 0, sizeof(extras));
+    extras.chain.sType = (WGPUSType)WGPUSType_InstanceExtras;
+    extras.backends = backends;
+    WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
+    idesc.nextInChain = &extras.chain;
+    return wgpuCreateInstance(&idesc);
+}
+
 static WGPUInstance acquire_instance(void) {
     pthread_mutex_lock(&g_instance_mu);
     if (!g_instance) {
-        WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
-        g_instance = wgpuCreateInstance(&idesc);
+        // Request Vulkan only first so wgpu-native does not initialize EGL/OpenGL or map libgallium.
+        g_instance = create_instance_with_backends(WGPUInstanceBackend_Vulkan);
+        if (!g_instance) {
+            g_instance = create_instance_with_backends(WGPUInstanceBackend_All);
+        }
     }
     WGPUInstance instance = g_instance;
     if (instance) g_instance_refs++;
@@ -811,6 +905,7 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     g->headless = !surf || surf->kind == UI_SURFACE_HEADLESS;
     g->surface_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
     g->view_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
+    g->present_mode = WGPUPresentMode_Fifo;
 
     g->instance = acquire_instance();
     if (!g->instance) { free(g); return NULL; }
@@ -1082,7 +1177,7 @@ void ui_gpu_release_image(UiGpu *g, uint32_t image) {
 // Draws 'count' image instances from 'first', one draw per run of instances naming the same image;
 // an instance whose image is not uploaded draws nothing.
 static void draw_images(UiGpu *g, WGPURenderPassEncoder rp, uint32_t first, uint32_t count) {
-    if (count == 0) return;
+    if (count == 0 || !g->image_pso || !g->imgs) return;
     wgpuRenderPassEncoderSetPipeline(rp, g->image_pso);
     wgpuRenderPassEncoderSetBindGroup(rp, 0, g->frame_bg, 0, NULL);
     uint32_t i = first, end = first + count;
@@ -1100,7 +1195,7 @@ static void draw_images(UiGpu *g, WGPURenderPassEncoder rp, uint32_t first, uint
 }
 
 static void draw(WGPURenderPassEncoder rp, WGPURenderPipeline pso, uint32_t first, uint32_t count) {
-    if (count == 0) return;
+    if (count == 0 || !pso) return;
     wgpuRenderPassEncoderSetPipeline(rp, pso);
     wgpuRenderPassEncoderDraw(rp, 6, count, 0, first);
 }
@@ -1114,8 +1209,11 @@ static void draw_quads(UiGpu *g, WGPURenderPassEncoder rp, uint32_t first, uint3
         bool is_vib = g->quads[i].kind == 1u;
         uint32_t j = i + 1;
         while (j < end && (g->quads[j].kind == 1u) == is_vib) j++;
-        wgpuRenderPassEncoderSetPipeline(rp, is_vib ? g->vibrancy_pso : g->quad_pso);
-        wgpuRenderPassEncoderDraw(rp, 6, j - i, 0, i);
+        WGPURenderPipeline pso = is_vib ? g->vibrancy_pso : g->quad_pso;
+        if (pso) {
+            wgpuRenderPassEncoderSetPipeline(rp, pso);
+            wgpuRenderPassEncoderDraw(rp, 6, j - i, 0, i);
+        }
         i = j;
     }
 }
@@ -1206,7 +1304,7 @@ static void draw_layer(
 ) {
     if (max_band == 0u) {
         draw_quads(g, rp, q_start, q_count);
-        if (t_count) {
+        if (t_count && g->tri_pso) {
             wgpuRenderPassEncoderSetPipeline(rp, g->tri_pso);
             wgpuRenderPassEncoderDraw(rp, 3, t_count, 0, t_start);
         }
@@ -1228,7 +1326,7 @@ static void draw_layer(
         }
         if (ti < te) {
             uint32_t t_end = ui_tri_band_end(g->tris, ti, te, b);
-            if (t_end > ti) {
+            if (t_end > ti && g->tri_pso) {
                 wgpuRenderPassEncoderSetPipeline(rp, g->tri_pso);
                 wgpuRenderPassEncoderDraw(rp, 3, t_end - ti, 0, ti);
             }
@@ -1372,13 +1470,19 @@ uint64_t ui_gpu_render_scene(
     if (ov_q_max > ov_max_band) ov_max_band = ov_q_max;
 
     uint32_t base_i = 0u, ov_i = 0u, base_i_max = 0u, ov_i_max = 0u;
-    ui_partition_images_banded(images, img_need, fb_cn, g->imgs, g->image_cap,
-        &base_i, &base_i_max, prim_base_mask, &ov_i, &ov_i_max, prim_ov_mask);
-    uint32_t in_n = base_i + ov_i;
-    ui_band_mask_or(base_mask, prim_base_mask);
-    ui_band_mask_or(ov_mask, prim_ov_mask);
-    if (base_i_max > base_max_band) base_max_band = base_i_max;
-    if (ov_i_max > ov_max_band) ov_max_band = ov_i_max;
+    uint32_t in_n = 0u;
+    if (img_need > 0u) {
+        if (!g->imgs) g->imgs = calloc(g->image_cap, sizeof(ImageInst));
+        if (g->imgs) {
+            ui_partition_images_banded(images, img_need, fb_cn, g->imgs, g->image_cap,
+                &base_i, &base_i_max, prim_base_mask, &ov_i, &ov_i_max, prim_ov_mask);
+            in_n = base_i + ov_i;
+            ui_band_mask_or(base_mask, prim_base_mask);
+            ui_band_mask_or(ov_mask, prim_ov_mask);
+            if (base_i_max > base_max_band) base_max_band = base_i_max;
+            if (ov_i_max > ov_max_band) ov_max_band = ov_i_max;
+        }
+    }
 
     // Partition canvas strokes into base layer and modal overlay (meta[2] & UI_STROKE_OVERLAY).
     // paint_live already emits base strokes before overlay strokes, each naming one of the frame's
@@ -1492,6 +1596,18 @@ uint64_t ui_gpu_render_scene(
     }
 
     if (is_device_lost(g) || (!g->headless && probe_device_lost(g))) return 0;
+    if (gn > g->glyph_cap && !reserve_gpu_storage(g, &g->glyph_buf, &g->glyph_cap, gn, MAX_GLYPHS, sizeof(GlyphInst))) {
+        gn = base_g = ov_g = base_ig = ov_ig = 0u;
+    }
+    if (upload_cn > g->clip_cap && !reserve_gpu_storage(g, &g->clip_buf, &g->clip_cap, upload_cn, MAX_CLIPS, sizeof(ClipRect))) {
+        return 0;
+    }
+    bool need_vib = false;
+    for (uint32_t qi = 0u; qi < qn; qi++) {
+        if (g->quads[qi].kind == 1u) { need_vib = true; break; }
+    }
+    ensure_optional_pipelines(g, need_vib, tn > 0u, sn > 0u, in_n > 0u);
+    if (is_device_lost(g)) return 0;
     uint64_t t0 = now_ns();
 
     WGPUTexture frame_tex = NULL;
@@ -2327,6 +2443,11 @@ typedef struct {
     uint64_t        id;
     uint8_t         face;
     bool            used;
+    bool            resolved;
+    bool            resolve_failed;
+    char            spec[MEASURE_PATH_CAP];
+    size_t          spec_len;
+    uint32_t        weight;
     MeasureFaceFile file;
 } MeasureRegFace;
 
@@ -2351,7 +2472,9 @@ typedef struct {
     hb_buffer_t      *fb_buf;
     UiFallback        fb;
     MeasureFaceFile   sys_faces[UI_FACE_USER];
+    bool              sys_resolved[UI_FACE_USER];
     MeasureFaceFile   fallback;
+    bool              fallback_resolved;
     MeasureRegFace    reg_faces[MEASURE_REG_CAP];
     MeasureSizedFont  fonts[MEASURE_FONT_CAP];
     uint64_t          clock;
@@ -2405,6 +2528,38 @@ static bool ui_measure_resolve_spec(FT_Library ft, const char *name, size_t len,
     return false;
 }
 
+static void ui_measure_ensure_sys_face_locked(uint32_t slot) {
+    if (slot >= UI_FACE_USER || g_measure.sys_resolved[slot]) return;
+    g_measure.sys_resolved[slot] = true;
+    if (slot < 4u) {
+        ui_measure_fc_find("sans-serif", ui_measure_fc_weight(slot), false, &g_measure.sys_faces[slot]);
+    } else if (slot == UI_FACE_MONO) {
+        ui_measure_fc_find("monospace", FC_WEIGHT_REGULAR, false, &g_measure.sys_faces[slot]);
+    } else if (slot == UI_FACE_LIGHT) {
+        ui_measure_fc_find("sans-serif", FC_WEIGHT_LIGHT, false, &g_measure.sys_faces[slot]);
+    } else if (slot == UI_FACE_TABULAR_MONO) {
+        ui_measure_ensure_sys_face_locked(UI_FACE_MONO);
+        g_measure.sys_faces[UI_FACE_TABULAR_MONO] = g_measure.sys_faces[UI_FACE_MONO];
+    }
+}
+
+static void ui_measure_ensure_fallback_locked(void) {
+    if (g_measure.fallback_resolved) return;
+    g_measure.fallback_resolved = true;
+    if (!ui_measure_fc_find("DejaVu Sans", FC_WEIGHT_REGULAR, true, &g_measure.fallback) &&
+        !ui_measure_fc_find("Noto Sans", FC_WEIGHT_REGULAR, true, &g_measure.fallback)) {
+        ui_measure_ensure_sys_face_locked(0u);
+        g_measure.fallback = g_measure.sys_faces[0];
+    }
+    if (g_measure.fallback.set && g_measure.fb.base_path[0] == '\0') {
+        size_t n = strlen(g_measure.fallback.path);
+        if (n < sizeof(g_measure.fb.base_path)) {
+            memcpy(g_measure.fb.base_path, g_measure.fallback.path, n + 1u);
+            g_measure.fb.base_index = g_measure.fallback.face_ix;
+        }
+    }
+}
+
 static bool ui_measure_ensure_init_locked(void) {
     if (g_measure.inited) return !g_measure.failed;
     g_measure.inited = true;
@@ -2417,21 +2572,7 @@ static bool ui_measure_ensure_init_locked(void) {
         g_measure.failed = true;
         return false;
     }
-    for (uint32_t w = 0; w < 4u; w++) {
-        ui_measure_fc_find("sans-serif", ui_measure_fc_weight(w), false, &g_measure.sys_faces[w]);
-    }
-    ui_measure_fc_find("monospace", FC_WEIGHT_REGULAR, false, &g_measure.sys_faces[UI_FACE_MONO]);
-    ui_measure_fc_find("sans-serif", FC_WEIGHT_LIGHT, false, &g_measure.sys_faces[UI_FACE_LIGHT]);
-    ui_measure_fc_find("monospace", FC_WEIGHT_REGULAR, false, &g_measure.sys_faces[UI_FACE_TABULAR_MONO]);
-    if (!ui_measure_fc_find("DejaVu Sans", FC_WEIGHT_REGULAR, true, &g_measure.fallback) &&
-        !ui_measure_fc_find("Noto Sans", FC_WEIGHT_REGULAR, true, &g_measure.fallback)) {
-        g_measure.fallback = g_measure.sys_faces[0];
-    }
-    if (!g_measure.sys_faces[0].set) {
-        g_measure.failed = true;
-        return false;
-    }
-    ui_fb_init(&g_measure.fb, g_measure.ft, g_measure.fallback.path, g_measure.fallback.face_ix);
+    ui_fb_init(&g_measure.fb, g_measure.ft, NULL, 0);
     return true;
 }
 
@@ -2483,7 +2624,7 @@ static MeasureSizedFont *ui_measure_get_sized_locked(const MeasureFaceFile *ff, 
     return slot;
 }
 
-static const MeasureRegFace *ui_measure_find_reg_locked(const UiText *t, uint8_t face) {
+static MeasureRegFace *ui_measure_find_reg_locked(const UiText *t, uint8_t face) {
     for (uint32_t i = 0u; i < MEASURE_REG_CAP; i++) {
         if (g_measure.reg_faces[i].used &&
             g_measure.reg_faces[i].owner == t &&
@@ -2492,6 +2633,15 @@ static const MeasureRegFace *ui_measure_find_reg_locked(const UiText *t, uint8_t
         }
     }
     return NULL;
+}
+
+static const MeasureFaceFile *ui_measure_reg_file_locked(MeasureRegFace *reg) {
+    if (!reg) return NULL;
+    if (!reg->resolved) {
+        reg->resolved = true;
+        reg->resolve_failed = !ui_measure_resolve_spec(g_measure.ft, reg->spec, reg->spec_len, reg->weight, &reg->file);
+    }
+    return reg->resolve_failed ? NULL : &reg->file;
 }
 
 #if UI_LINUX_HAS_WGPU
@@ -2524,25 +2674,21 @@ static void ui_measure_note_face(const UiText *t, uint32_t face, const uint8_t *
         pthread_mutex_unlock(&g_measure_mu);
         return;
     }
-    if (ui_measure_ensure_init_locked()) {
-        char name[MEASURE_PATH_CAP];
-        memcpy(name, spec, (size_t)spec_len);
-        name[spec_len] = '\0';
-        MeasureFaceFile ff;
-        if (ui_measure_resolve_spec(g_measure.ft, name, (size_t)spec_len, weight, &ff)) {
-            uint32_t dst_ix = slot < MEASURE_REG_CAP ? slot : free_ix;
-            if (dst_ix < MEASURE_REG_CAP) {
-                uint64_t id = ++g_measure.next_reg_id;
-                if (id == 0uLL) id = ++g_measure.next_reg_id;
-                g_measure.reg_faces[dst_ix].owner = t;
-                g_measure.reg_faces[dst_ix].id = id;
-                g_measure.reg_faces[dst_ix].face = (uint8_t)face;
-                g_measure.reg_faces[dst_ix].used = true;
-                g_measure.reg_faces[dst_ix].file = ff;
-            }
-        } else if (slot < MEASURE_REG_CAP) {
-            memset(&g_measure.reg_faces[slot], 0, sizeof(g_measure.reg_faces[slot]));
-        }
+    // Defer Fontconfig resolution until ui_text_measure actually measures this face.
+    uint32_t dst_ix = slot < MEASURE_REG_CAP ? slot : free_ix;
+    if (dst_ix < MEASURE_REG_CAP) {
+        uint64_t id = ++g_measure.next_reg_id;
+        if (id == 0uLL) id = ++g_measure.next_reg_id;
+        MeasureRegFace *dst = &g_measure.reg_faces[dst_ix];
+        memset(dst, 0, sizeof(*dst));
+        dst->owner = t;
+        dst->id = id;
+        dst->face = (uint8_t)face;
+        dst->used = true;
+        memcpy(dst->spec, spec, (size_t)spec_len);
+        dst->spec[spec_len] = '\0';
+        dst->spec_len = (size_t)spec_len;
+        dst->weight = weight;
     }
     pthread_mutex_unlock(&g_measure_mu);
 }
@@ -2564,8 +2710,11 @@ static void ui_measure_forget_text(const UiText *t) {
 // lays them out; negative when its font does not open.
 static double ui_measure_fallback_locked(uint16_t slot, uint32_t px_q4, const uint8_t *text, uint32_t lo, uint32_t hi) {
     MeasureFaceFile file;
-    const MeasureFaceFile *ff = &g_measure.fallback;
-    if (slot != UI_FB_BASE_SLOT) {
+    const MeasureFaceFile *ff = NULL;
+    if (slot == UI_FB_BASE_SLOT) {
+        ui_measure_ensure_fallback_locked();
+        ff = &g_measure.fallback;
+    } else {
         const char *path = NULL;
         if (!ui_fb_file(&g_measure.fb, slot, &path, &file.face_ix)) return -1.0;
         size_t n = strlen(path);
@@ -2613,7 +2762,7 @@ float ui_text_measure(
     bool cacheable = !custom_family && text_len <= MEASURE_WIDTH_MAX_BYTES;
 
     pthread_mutex_lock(&g_measure_mu);
-    const MeasureRegFace *reg = (!custom_family && face >= UI_FACE_USER)
+    MeasureRegFace *reg = (!custom_family && face >= UI_FACE_USER)
         ? ui_measure_find_reg_locked(t, face) : NULL;
     if (cacheable) {
         // System faces and unregistered user faces resolve to shared sys_faces entries (id 0);
@@ -2647,24 +2796,23 @@ float ui_text_measure(
     if (!ff) {
         if (face >= UI_FACE_USER) {
             if (custom_family) reg = ui_measure_find_reg_locked(t, face);
-            if (reg) ff = &reg->file;
-        } else if (g_measure.sys_faces[face].set) {
-            ff = &g_measure.sys_faces[face];
+            ff = ui_measure_reg_file_locked(reg);
+        } else {
+            ui_measure_ensure_sys_face_locked(face);
+            if (g_measure.sys_faces[face].set) ff = &g_measure.sys_faces[face];
         }
-        if (!ff) ff = &g_measure.sys_faces[0];
+        if (!ff) {
+            ui_measure_ensure_sys_face_locked(0u);
+            ff = &g_measure.sys_faces[0];
+        }
     }
 
-    MeasureSizedFont *fb = ui_measure_get_sized_locked(&g_measure.fallback, px_q4);
     MeasureSizedFont *f = ui_measure_get_sized_locked(ff, px_q4);
     if (!f) {
         pthread_mutex_unlock(&g_measure_mu);
         return 0.0f;
     }
-    if (fb && (!fb->used || fb->px_q4 != px_q4 || fb->path_hash != g_measure.fallback.path_hash ||
-               fb->face_ix != g_measure.fallback.face_ix || strcmp(fb->path, g_measure.fallback.path) != 0)) {
-        fb = NULL;
-    }
-    if (fb == f) fb = NULL;
+    MeasureSizedFont *fb = NULL;
 
     ui_hb_shape_utf8(f->hb, f->ft, g_measure.buf, text, (uint32_t)text_len);
     unsigned int count = 0;
@@ -2687,7 +2835,6 @@ float ui_text_measure(
             pthread_mutex_unlock(&g_measure_mu);
             return 0.0f;
         }
-        if (fb && (!fb->used || fb->px_q4 != px_q4)) fb = NULL;
     }
     for (unsigned int i = 0; i < count; i++) {
         uint32_t cl = info[i].cluster;
@@ -2697,9 +2844,16 @@ float ui_text_measure(
             if (ch == '\t') {
                 hb_font_t *shb = f->hb;
                 hb_codepoint_t sg = 0;
-                if (!hb_font_get_nominal_glyph(shb, ' ', &sg) && fb && fb->used) {
-                    shb = fb->hb;
-                    if (!hb_font_get_nominal_glyph(shb, ' ', &sg)) sg = 0;
+                if (!hb_font_get_nominal_glyph(shb, ' ', &sg)) {
+                    if (!fb) {
+                        ui_measure_ensure_fallback_locked();
+                        fb = ui_measure_get_sized_locked(&g_measure.fallback, px_q4);
+                        if (fb == f) fb = NULL;
+                    }
+                    if (fb && fb->used) {
+                        shb = fb->hb;
+                        if (!hb_font_get_nominal_glyph(shb, ' ', &sg)) sg = 0;
+                    }
                 }
                 if (sg != 0) w_px += (double)hb_font_get_glyph_h_advance(shb, sg) / 64.0;
             }
