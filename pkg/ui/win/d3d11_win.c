@@ -151,7 +151,10 @@ void ui_gpu_refresh_cleartype(void) {
 static void ct_read_cfg(bool *out_opt_in, uint32_t *out_params) {
     AcquireSRWLockShared(&g_ct_lock);
     bool opt_in = (g_ct_cfg.env_mode == 1);
-    uint32_t params = (g_ct_cfg.contrast & 0xFFFFu) | (g_ct_cfg.bgr ? 0x10000u : 0u);
+    uint32_t params = (g_ct_cfg.contrast & 0xFFFu)
+                    | (32u << 12u)
+                    | (255u << 20u)
+                    | (g_ct_cfg.bgr ? 0x10000000u : 0u);
     ReleaseSRWLockShared(&g_ct_lock);
     *out_opt_in = opt_in;
     *out_params = params;
