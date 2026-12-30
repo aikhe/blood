@@ -123,18 +123,23 @@ struct UiText {
     FT_Library   ft;
     float        scale;
     FaceFile     faces[UI_FACE_SLOTS];
+    bool         sys_resolved[UI_FACE_USER];
     FaceFile     fallback;
+    bool         fallback_resolved;
     SizedFont    fonts[FONT_CACHE];
     uint64_t     clock;
     GlyphEntry   glyphs[GLYPH_CAP];
+    bool         glyphs_dirty;
     uint8_t     *atlas;
     uint32_t     shelf_x, shelf_y, shelf_h;
+    uint32_t     atlas_used_y;
     uint32_t     dirty_y0, dirty_y1;
     // Set when a glyph did not fit: ui_text_begin_frame starts both atlases over.
     bool         atlas_full;
     // The colour atlas, premultiplied BGRA8 with sRGB-encoded colour; made at the first colour glyph.
     uint8_t     *color_atlas;
     uint32_t     color_x, color_y, color_h;
+    uint32_t     color_used_y;
     uint32_t     color_dirty_y0, color_dirty_y1;
     UiFallback   fb;
     hb_buffer_t *buf;
@@ -164,15 +169,65 @@ static bool fc_find_family(const char *name, int weight, bool exact, FaceFile *o
     return true;
 }
 
+static void ensure_sys_face(UiText *t, uint32_t slot) {
+    if (slot >= UI_FACE_USER || t->sys_resolved[slot]) return;
+    t->sys_resolved[slot] = true;
+    if (slot < 4u) {
+        fc_find_family("sans-serif", fc_weight(slot), false, &t->faces[slot]);
+    } else if (slot == UI_FACE_MONO) {
+        fc_find_family("monospace", FC_WEIGHT_REGULAR, false, &t->faces[slot]);
+    } else if (slot == UI_FACE_LIGHT) {
+        fc_find_family("sans-serif", FC_WEIGHT_LIGHT, false, &t->faces[slot]);
+    } else if (slot == UI_FACE_TABULAR_MONO) {
+        ensure_sys_face(t, UI_FACE_MONO);
+        t->faces[UI_FACE_TABULAR_MONO] = t->faces[UI_FACE_MONO];
+    }
+}
+
+static void ensure_fallback_face(UiText *t) {
+    if (t->fallback_resolved) return;
+    t->fallback_resolved = true;
+    if (!fc_find_family("DejaVu Sans", FC_WEIGHT_REGULAR, true, &t->fallback) &&
+        !fc_find_family("Noto Sans", FC_WEIGHT_REGULAR, true, &t->fallback)) {
+        t->fallback = t->faces[0];
+    }
+    if (t->fallback.set && t->fb.base_path[0] == '\0') {
+        size_t n = strlen(t->fallback.path);
+        if (n < sizeof(t->fb.base_path)) {
+            memcpy(t->fb.base_path, t->fallback.path, n + 1u);
+            t->fb.base_index = t->fallback.index;
+        }
+    }
+}
+
 static void forget_glyphs(UiText *t) {
-    memset(t->glyphs, 0, sizeof(t->glyphs));
-    memset(t->atlas, 0, (size_t)UI_ATLAS_DIM * UI_ATLAS_DIM);
+    if (t->glyphs_dirty) {
+        memset(t->glyphs, 0, sizeof(t->glyphs));
+        t->glyphs_dirty = false;
+    }
+    if (t->atlas_used_y > 0u) {
+        uint32_t rows = t->atlas_used_y > UI_ATLAS_DIM ? UI_ATLAS_DIM : t->atlas_used_y;
+        memset(t->atlas, 0, (size_t)rows * UI_ATLAS_DIM);
+        t->dirty_y0 = 0;
+        t->dirty_y1 = rows;
+        t->atlas_used_y = 0;
+    } else {
+        t->dirty_y0 = UI_ATLAS_DIM;
+        t->dirty_y1 = 0;
+    }
     t->shelf_x = 1; t->shelf_y = 1; t->shelf_h = 0;
-    t->dirty_y0 = 0; t->dirty_y1 = UI_ATLAS_DIM;
     t->color_x = 1; t->color_y = 1; t->color_h = 0;
     if (t->color_atlas) {
-        memset(t->color_atlas, 0, (size_t)UI_COLOR_ATLAS_DIM * UI_COLOR_ATLAS_DIM * 4u);
-        t->color_dirty_y0 = 0; t->color_dirty_y1 = UI_COLOR_ATLAS_DIM;
+        if (t->color_used_y > 0u) {
+            uint32_t crows = t->color_used_y > UI_COLOR_ATLAS_DIM ? UI_COLOR_ATLAS_DIM : t->color_used_y;
+            memset(t->color_atlas, 0, (size_t)crows * UI_COLOR_ATLAS_DIM * 4u);
+            t->color_dirty_y0 = 0;
+            t->color_dirty_y1 = crows;
+            t->color_used_y = 0;
+        } else {
+            t->color_dirty_y0 = UI_COLOR_ATLAS_DIM;
+            t->color_dirty_y1 = 0;
+        }
     }
     t->atlas_full = false;
 }
@@ -201,21 +256,19 @@ UiText *ui_text_create(float scale) {
         return NULL;
     }
     t->scale = (isfinite(scale) && scale >= 0.25f) ? scale : 1.0f;
-    for (uint32_t w = 0; w < 4; w++) fc_find_family("sans-serif", fc_weight(w), false, &t->faces[w]);
-    fc_find_family("monospace", FC_WEIGHT_REGULAR, false, &t->faces[UI_FACE_MONO]);
-    fc_find_family("sans-serif", FC_WEIGHT_LIGHT, false, &t->faces[UI_FACE_LIGHT]);
-    fc_find_family("monospace", FC_WEIGHT_REGULAR, false, &t->faces[UI_FACE_TABULAR_MONO]);
-    if (!fc_find_family("DejaVu Sans", FC_WEIGHT_REGULAR, true, &t->fallback) &&
-        !fc_find_family("Noto Sans", FC_WEIGHT_REGULAR, true, &t->fallback)) {
-        t->fallback = t->faces[0];
-    }
+    ensure_sys_face(t, 0u);
     if (!t->faces[0].set) {
         fprintf(stderr, "ui text: Fontconfig found no sans-serif face\n");
         ui_text_destroy(t);
         return NULL;
     }
-    ui_fb_init(&t->fb, t->ft, t->fallback.path, t->fallback.index);
-    forget_glyphs(t);
+    ui_fb_init(&t->fb, t->ft, NULL, 0);
+    // Newly allocated atlas memory and fresh WebGPU textures are already zeroed; avoid faulting
+    // unused pages or uploading 4 MiB of zeros before the first glyph is rasterized.
+    t->shelf_x = 1; t->shelf_y = 1; t->shelf_h = 0;
+    t->dirty_y0 = UI_ATLAS_DIM; t->dirty_y1 = 0;
+    t->color_x = 1; t->color_y = 1; t->color_h = 0;
+    t->color_dirty_y0 = UI_COLOR_ATLAS_DIM; t->color_dirty_y1 = 0;
     return t;
 }
 
@@ -277,7 +330,9 @@ bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64
     for (uint32_t i = 0; i < FONT_CACHE; i++) {
         if (t->fonts[i].used && (t->fonts[i].key >> 16) == face) drop_font(&t->fonts[i]);
     }
-    t->atlas_full = true;
+    if (t->glyphs_dirty || t->atlas_used_y > 0u || t->color_used_y > 0u) {
+        t->atlas_full = true;
+    }
     forget_shapes(t);
     t->faces[face] = found;
     return found.set;
@@ -289,10 +344,16 @@ static SizedFont *get_sized(UiText *t, uint32_t slot, uint32_t px_q4) {
     const char *path = NULL;
     int index = 0;
     if (slot > FALLBACK_SLOT) {
+        if (slot == UI_FB_EMOJI_SLOT) (void)ui_fb_ensure_emoji(&t->fb);
         if (!ui_fb_file(&t->fb, slot, &path, &index)) return NULL;
+    } else if (slot == FALLBACK_SLOT) {
+        ensure_fallback_face(t);
+        path = t->fallback.path;
+        index = t->fallback.index;
     } else {
+        if (slot < UI_FACE_USER) ensure_sys_face(t, slot);
         if (slot < UI_FACE_SLOTS && !t->faces[slot].set) slot = 0;
-        const FaceFile *ff = slot == FALLBACK_SLOT ? &t->fallback : &t->faces[slot];
+        const FaceFile *ff = &t->faces[slot];
         path = ff->path;
         index = ff->index;
     }
@@ -408,7 +469,8 @@ static bool raster_color(UiText *t, const SizedFont *f, uint64_t key, GlyphEntry
     if (!t->color_atlas) {
         t->color_atlas = calloc((size_t)UI_COLOR_ATLAS_DIM * UI_COLOR_ATLAS_DIM, 4u);
         if (!t->color_atlas) return false;
-        t->color_dirty_y0 = 0; t->color_dirty_y1 = UI_COLOR_ATLAS_DIM;
+        t->color_dirty_y0 = UI_COLOR_ATLAS_DIM; t->color_dirty_y1 = 0;
+        t->color_used_y = 0;
     }
     uint32_t gw = (uint32_t)wf, gh = (uint32_t)hf;
     uint32_t ax = t->color_x, ay = t->color_y, sh = t->color_h;
@@ -428,8 +490,10 @@ static bool raster_color(UiText *t, const SizedFont *f, uint64_t key, GlyphEntry
     t->color_x = ax + gw + 1u;
     t->color_y = ay;
     t->color_h = gh > sh ? gh : sh;
+    if (ay + gh > t->color_used_y) t->color_used_y = ay + gh;
     if (ay < t->color_dirty_y0) t->color_dirty_y0 = ay;
     if (ay + gh > t->color_dirty_y1) t->color_dirty_y1 = ay + gh;
+    t->glyphs_dirty = true;
     *e = (GlyphEntry){
         .key = key,
         .x = (uint16_t)ax, .y = (uint16_t)ay, .w = (uint16_t)gw, .h = (uint16_t)gh,
@@ -469,6 +533,7 @@ static const GlyphEntry *raster(UiText *t, SizedFont *f, uint32_t gid, uint32_t 
         bl < INT16_MIN || bl > INT16_MAX || bt < INT16_MIN || bt > INT16_MAX ||
         !bm->buffer || stride < gw || bm->pixel_mode != FT_PIXEL_MODE_GRAY) {
         // Nothing to draw (a space, or larger than the atlas): remember that, so it is not loaded again.
+        t->glyphs_dirty = true;
         *e = (GlyphEntry){ .key = key, .used = true };
         return e;
     }
@@ -492,8 +557,10 @@ static const GlyphEntry *raster(UiText *t, SizedFont *f, uint32_t gid, uint32_t 
     t->shelf_x = ax + gw + 1u;
     t->shelf_y = ay;
     t->shelf_h = gh > sh ? gh : sh;
+    if (ay + gh > t->atlas_used_y) t->atlas_used_y = ay + gh;
     if (ay < t->dirty_y0) t->dirty_y0 = ay;
     if (ay + gh > t->dirty_y1) t->dirty_y1 = ay + gh;
+    t->glyphs_dirty = true;
     *e = (GlyphEntry){
         .key = key,
         .x = (uint16_t)ax, .y = (uint16_t)ay, .w = (uint16_t)gw, .h = (uint16_t)gh,
@@ -628,9 +695,12 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
                 if (ch == '\t') {
                     hb_font_t *shb = f->hb;
                     hb_codepoint_t sg = 0;
-                    if (!hb_font_get_nominal_glyph(shb, ' ', &sg) && fb) {
-                        shb = fb->hb;
-                        if (!hb_font_get_nominal_glyph(shb, ' ', &sg)) sg = 0;
+                    if (!hb_font_get_nominal_glyph(shb, ' ', &sg)) {
+                        SizedFont *space_fb = fb ? fb : fallback_font(t, f, FALLBACK_SLOT);
+                        if (space_fb && space_fb != f) {
+                            shb = space_fb->hb;
+                            if (!hb_font_get_nominal_glyph(shb, ' ', &sg)) sg = 0;
+                        }
                     }
                     if (sg != 0) adv = (float)hb_font_get_glyph_h_advance(shb, sg) / 64.0f;
                 }
@@ -949,14 +1019,12 @@ uint32_t ui_text_shape_band(
         // Every text run requires a clip slot; fail closed (drop) when the clip table is full.
         if (!clips || !clip_count || *clip_count >= clip_cap) continue;
         if (defer_vclip && em.n >= em.cap) continue;
-        SizedFont *fb = get_font(t, FALLBACK_SLOT, tr->size_milli);
         // Without a colour emoji font an emoji run is text in the regular sans.
-        bool emoji = tr->face == UI_FACE_EMOJI && t->fb.emoji != NULL;
+        bool emoji = tr->face == UI_FACE_EMOJI && ui_fb_ensure_emoji(&t->fb) != NULL;
         SizedFont *f = get_font(t, tr->face, tr->size_milli);
         if (!f) continue;
-        // Making f may have evicted fb; the fallback is optional, so look it up once more.
-        if (fb && !fb->used) fb = get_font(t, FALLBACK_SLOT, tr->size_milli);
-        if (fb == f) fb = NULL;
+        // Fallback font is resolved lazily only when a tab needs a missing space glyph or a fallback run shapes.
+        SizedFont *fb = NULL;
         const uint8_t *s = text_bytes + tr->byte_off;
         em.zoom = ui_run_scale(tr);
         em.zoom_y = ui_run_scale_y(tr, em.zoom);
@@ -1041,7 +1109,7 @@ const uint8_t *ui_text_color_atlas(const UiText *t) {
 }
 
 bool ui_text_color_emoji(const UiText *t) {
-    return t && t->fb.emoji != NULL;
+    return t && ui_fb_ensure_emoji(&((UiText *)t)->fb) != NULL;
 }
 
 static pthread_once_t g_color_emoji_once = PTHREAD_ONCE_INIT;
