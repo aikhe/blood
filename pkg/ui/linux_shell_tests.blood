@@ -2169,6 +2169,7 @@ uint64_t ui_gpu_render_scene(
 void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
 void ui_gpu_set_icon_run_prefix(UiGpu *, uint32_t) {}
 UiText *ui_gpu_text(UiGpu *) { return NULL; }
+bool ui_text_color_emoji(const UiText *) { return false; }
 float ui_text_measure(UiText *, float, const uint8_t *, uint64_t, float, uint32_t, const uint8_t *, uint64_t) { return 0.0f; }
 
 static uint64_t present_flags(uint64_t host, uint64_t flags) {
@@ -3603,10 +3604,10 @@ static uint32_t shape(
 }
 
 static void emit_range(
-    UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const Shaped *shaped,
+    UiText *t, Emit *em, SizedFont *f, const Shaped *shaped,
     uint32_t i0, uint32_t i1, float x_px, float base_px
 ) {
-    (void)t; (void)f; (void)fb; (void)shaped; (void)x_px;
+    (void)t; (void)f; (void)shaped; (void)x_px;
     if (em->lines == 0u) em->first_base = base_px;
     em->last_base = base_px;
     em->lines++;
@@ -7040,6 +7041,7 @@ static int retired = 0;
 void ui_gpu_retire_swapchain(UiGpu *) { retired++; }
 void ui_gpu_set_icon_run_prefix(UiGpu *, uint32_t) {}
 UiText *ui_gpu_text(UiGpu *) { return NULL; }
+bool ui_text_color_emoji(const UiText *) { return false; }
 float ui_text_measure(UiText *, float, const uint8_t *, uint64_t, float, uint32_t, const uint8_t *, uint64_t) { return 0.0f; }
 
 static void present(uint64_t host) {
@@ -8727,6 +8729,221 @@ int main(void) {
 }
 "##
         let .Some(ran) = run_gpu_probe(probe)? else { return }
+        assert ran.status is .Code(0)
+    }
+}
+
+test "Linux text falls back to an installed font per character, shapes emoji sequences whole, and measures what it draws" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let cf = run(["pkg-config", "--cflags", "freetype2", "harfbuzz", "fontconfig"])?
+        let lf = run(["pkg-config", "--libs", "freetype2", "harfbuzz", "fontconfig"])?
+        if !(cf.status is .Code(0)) || !(lf.status is .Code(0)) { return }
+        let c_src = r##"#include "pkg/ui/linux/text_linux.c"
+#include <assert.h>
+
+// Whether the first cluster of 's' ends after 'bytes' and is an emoji.
+static bool cluster(const char *s, uint32_t bytes, bool emoji) {
+    bool got = false;
+    return ui_fb_cluster_end((const uint8_t *)s, (uint32_t)strlen(s), 0u, &got) == bytes && got == emoji;
+}
+
+static uint32_t shaped(UiText *t, uint32_t face, const char *s, const Shaped **g, float *w) {
+    SizedFont *f = get_font(t, face, 16u * 64u), *fb = get_font(t, FALLBACK_SLOT, 16u * 64u);
+    assert(f);
+    return shape(t, f, fb == f ? NULL : fb, (const uint8_t *)s, (uint32_t)strlen(s), w, g);
+}
+
+// Every character came from some font, and the run measures as wide as it draws.
+static bool drawn(UiText *t, uint32_t face, const char *s) {
+    const Shaped *g = NULL;
+    float w = 0.0f;
+    uint32_t n = shaped(t, face, s, &g, &w);
+    for (uint32_t i = 0; i < n; i++) if (!g[i].blank && g[i].gid == 0u) return false;
+    float m = ui_text_measure(t, 1.0f, (const uint8_t *)s, strlen(s), 16.0f, face, NULL, 0u);
+    return n > 0u && fabsf(m - w) < 0.02f;
+}
+
+static bool installed(uint32_t cp) {
+    FcCharSet *cs = FcCharSetCreate();
+    FcCharSetAddChar(cs, cp);
+    FcPattern *pat = FcPatternBuild(NULL, FC_CHARSET, FcTypeCharSet, cs, FC_SCALABLE, FcTypeBool, FcTrue, (char *)NULL);
+    FcObjectSet *os = FcObjectSetBuild(FC_FILE, (char *)NULL);
+    FcFontSet *set = FcFontList(NULL, pat, os);
+    bool any = set && set->nfont > 0;
+    if (set) FcFontSetDestroy(set);
+    FcObjectSetDestroy(os); FcPatternDestroy(pat); FcCharSetDestroy(cs);
+    return any;
+}
+
+int main(void) {
+    assert(cluster("a", 1u, false) && cluster("1", 1u, false) && cluster("#x", 1u, false));
+    assert(cluster("e\u0301x", 3u, false) && cluster("\u65E5\u672C", 3u, false));
+    assert(cluster("1\uFE0F\u20E3" "2", 7u, true) && cluster("1\u20E3", 4u, false));
+    assert(cluster("\u2764", 3u, false) && cluster("\u2764\uFE0F", 6u, true) && cluster("\u26A1", 3u, true));
+    assert(cluster("\u26A1\uFE0E", 6u, false) && cluster("\u00A9\uFE0F", 5u, true) && cluster("\u00A9", 2u, false));
+    assert(cluster("\U0001F680\U0001F680", 4u, true) && cluster("\U0001F44D\U0001F3FD!", 8u, true));
+    assert(cluster("\U0001F1EF\U0001F1F5\U0001F1FA", 8u, true) && cluster("\U0001F1EF", 4u, false));
+    assert(cluster("\U0001F469\u200D\U0001F4BB x", 11u, true));
+    assert(cluster("\xFF\xF0", 1u, false));
+
+    UiText *t = ui_text_create(1.0f);
+    assert(t);
+    assert(drawn(t, UI_FACE_MONO, "plain text\twith a tab") && drawn(t, 0u, "plain"));
+    if (installed(0x65E5u) && installed(0xD130u)) {
+        assert(drawn(t, UI_FACE_MONO, "\u65E5\u672C\u8A9E \uD130\uBBF8\uB110 mixed"));
+        assert(drawn(t, 0u, "\u65E5\u672C\u8A9E"));
+        // The answer is the font set's, not a matter of what was asked first.
+        UiText *u = ui_text_create(1.0f);
+        assert(u && ui_fb_slot(&u->fb, 0xD130u) == ui_fb_slot(&t->fb, 0xD130u));
+        ui_text_destroy(u);
+        // Right to left, the stretch from the other font keeps its place among its neighbours.
+        const Shaped *g = NULL;
+        float w = 0.0f;
+        uint32_t n = shaped(t, 0u, "\u05D0\u65E5\u05D1", &g, &w);
+        if (n == 3u) assert(g[0].cluster == 5u && g[1].cluster == 2u && g[2].cluster == 0u);
+    }
+    assert(ui_text_color_emoji(t) == ui_text_color_emoji_installed());
+    if (ui_text_color_emoji(t)) {
+        static const char *const one[] = {
+            "\U0001F680", "\U0001F469\u200D\U0001F4BB", "\U0001F1FA\U0001F1F8", "\U0001F44D\U0001F3FD", "\u2764\uFE0F", "1\uFE0F\u20E3",
+        };
+        for (uint32_t i = 0; i < sizeof(one) / sizeof(one[0]); i++) {
+            const Shaped *g = NULL;
+            float w = 0.0f;
+            assert(shaped(t, UI_FACE_MONO, one[i], &g, &w) == 1u);
+            assert(g[0].fb == UI_FB_EMOJI_SLOT && w > 12.0f && w < 28.0f);
+            assert(drawn(t, UI_FACE_MONO, one[i]));
+        }
+        const Shaped *g = NULL;
+        float w = 0.0f;
+        assert(shaped(t, UI_FACE_MONO, "1 #", &g, &w) == 3u && g[0].fb == 0u && g[2].fb == 0u);
+        assert(!ui_text_color_atlas(t));
+    }
+    ui_text_destroy(t);
+    return 0;
+}
+"##
+        let td = std.r#test.TempDir.with_prefix("ui_linux_fallback")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cfl: Vec<str> = [
+            "-pthread", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-DUI_LINUX_HAS_WGPU=0",
+            "-I.", "-Ipkg/ui/linux", "-Ipkg/ui/mac",
+        ]
+        cfl.append_cloned(std.text.split_whitespace(cf.stdout))
+        cfl.push("pkg/ui/linux/wgpu_linux.c")
+        let lfl = with_rpath_flags(std.text.split_whitespace(lf.stdout))
+        lfl.push("-lm")
+        let bpath = td.join("fallback.bin")?
+        assert_built(cc_compile(td.join("fallback.c")?, c_src, cfl, lfl, .Some(bpath.clone()))?)
+        let ran = run([bpath])?
+        assert ran.stderr == ""
+        assert ran.status is .Code(0)
+    }
+}
+
+test "a Linux emoji draws in color from its own atlas, fits its icon rect, fades with its run, and draws again once evicted" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe = r##"#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include "pkg/ui/linux/wgpu_linux.c"
+
+#define W 256u
+#define H 64u
+static const char text[] = "\U0001F680" "A";
+static uint8_t px[W * H * 4u], bg[4];
+
+typedef struct { uint32_t x0, y0, x1, y1, inked, colored, peak; } Seen;
+
+// What differs from the background in columns [x0, x1), and how much of that is not grey.
+static Seen look(UiGpu *g, uint32_t x0, uint32_t x1) {
+    assert(ui_gpu_read_pixels(g, px, sizeof(px)) == sizeof(px));
+    memcpy(bg, px + (W * H - 1u) * 4u, 4u);
+    Seen s = { .x0 = W, .y0 = H };
+    for (uint32_t y = 0; y < H; y++) {
+        for (uint32_t x = x0; x < x1; x++) {
+            const uint8_t *p = px + (y * W + x) * 4u;
+            int d = 0, lo = 255, hi = 0;
+            for (int k = 0; k < 3; k++) {
+                int e = abs((int)p[k] - (int)bg[k]);
+                if (e > d) d = e;
+                if (p[k] < lo) lo = p[k];
+                if (p[k] > hi) hi = p[k];
+            }
+            if (d < 12) continue;
+            s.inked++;
+            s.colored += hi - lo > 40;
+            if ((uint32_t)d > s.peak) s.peak = (uint32_t)d;
+            if (x < s.x0) s.x0 = x;
+            if (x >= s.x1) s.x1 = x + 1u;
+            if (y < s.y0) s.y0 = y;
+            if (y >= s.y1) s.y1 = y + 1u;
+        }
+    }
+    return s;
+}
+
+static TextRun run_at(float x, float w, uint32_t off, uint32_t len, uint8_t face, uint8_t alpha) {
+    return (TextRun){ .rect = { x, 8.0f, w, 40.0f }, .byte_off = off, .byte_len = len, .size_milli = 20u * 64u,
+                      .face = face, .align = 1u, .rgba = { 255u, 255u, 255u, alpha } };
+}
+
+static void present(UiGpu *g, const TextRun *runs, uint32_t n) {
+    assert(ui_gpu_render_scene(g, NULL, 0, NULL, 0, runs, n, (const uint8_t *)text, sizeof(text) - 1u,
+                               NULL, 0, NULL, 0, NULL, 0, 0.0f) > 0);
+}
+
+int main(void) {
+    if (!ui_text_color_emoji_installed()) return 0;
+    UiGpu *g = ui_gpu_create(NULL, W, H, 1.0f);
+    assert(g);
+    TextRun letter = run_at(0.0f, 40.0f, 4u, 1u, 0u, 255u);
+    present(g, &letter, 1u);
+    assert(look(g, 0u, 40u).inked > 0u && look(g, 0u, 40u).colored == 0u);
+    assert(!g->color_full_size && ui_gpu_evict_icon(g, NULL, 0u) == 0u);
+
+    TextRun runs[4] = { letter, run_at(64.0f, 40.0f, 0u, 4u, 0u, 255u), run_at(128.0f, 40.0f, 0u, 4u, UI_FACE_EMOJI, 255u),
+                        run_at(192.0f, 40.0f, 0u, 4u, UI_FACE_EMOJI, 90u) };
+    present(g, runs, 4u);
+    assert(g->color_full_size);
+    Seen a = look(g, 0u, 40u), in_text = look(g, 56u, 112u), icon = look(g, 120u, 176u), faded = look(g, 184u, 240u);
+    assert(a.inked > 0u && a.colored == 0u);
+    assert(in_text.colored > 20u && icon.colored > in_text.colored);
+    // The icon fills its 40-point square, in the middle of it, and stays inside.
+    assert(icon.x0 >= 128u && icon.x1 <= 168u && icon.y0 >= 8u && icon.y1 <= 48u);
+    assert(icon.x1 - icon.x0 > 28u && icon.y1 - icon.y0 > 28u);
+    assert(faded.x0 - 64u == icon.x0 && faded.peak < icon.peak);
+
+    static uint8_t before[sizeof(px)];
+    memcpy(before, px, sizeof(px));
+    const uint8_t *rocket = (const uint8_t *)text;
+    assert(ui_gpu_evict_icon(g, (const uint8_t *)"missing", 7u) == 0u);
+    assert(ui_gpu_evict_icon(g, rocket, 4u) == 2u && ui_gpu_evict_icon(g, rocket, 4u) == 0u);
+    present(g, runs, 4u);
+    (void)look(g, 0u, W);
+    assert(memcmp(before, px, sizeof(px)) == 0);
+    assert(ui_gpu_evict_icon(g, NULL, 0u) == 2u);
+    present(g, runs, 4u);
+    (void)look(g, 0u, W);
+    assert(memcmp(before, px, sizeof(px)) == 0);
+
+    // Emoji at more sizes than the color atlas holds: the frame starts it over and still draws them.
+    for (uint32_t size = 40u; size < 60u; size++) {
+        TextRun big[3];
+        for (uint32_t i = 0; i < 3u; i++) {
+            big[i] = run_at((float)i * 80.0f, 80.0f, 0u, 4u, UI_FACE_EMOJI, 255u);
+            big[i].rect = (blood_f32x4){ (float)i * 80.0f, 0.0f, (float)(size + i), (float)(size + i) };
+        }
+        present(g, big, 3u);
+        for (uint32_t i = 0; i < 3u; i++) assert(look(g, i * 80u, i * 80u + 64u).colored > 100u);
+    }
+    ui_gpu_destroy(g);
+    return 0;
+}
+"##
+        let .Some(ran) = run_gpu_probe(probe)? else { return }
+        assert ran.stderr == ""
         assert ran.status is .Code(0)
     }
 }
@@ -10768,7 +10985,7 @@ test "Linux shell lowers IconRun entries to centered TextRuns with safe clip/tex
         let ui_h: str = std.sys.Fs.read_text("pkg/ui/linux/ui_linux.h")?
         let gpu: str = std.sys.Fs.read_text("pkg/ui/linux/wgpu_linux.c")?
 
-        assert !sh_c.contains("caps |= UI_CAP_ICONS") && sh_c.contains("`UI_CAP_ICONS` stays unset")
+        assert sh_c.contains("if (ui_text_color_emoji_installed()) caps |= UI_CAP_ICONS;")
         assert sh_h.contains("TextRun  *icon_runs;") && sh_h.contains("uint8_t  *icon_text;") && sh_h.contains("ClipRect *icon_clips;")
         assert sh_h.contains("bool      theme_light;")
         assert ui_h.contains("void     ui_gpu_set_icon_run_prefix(UiGpu *g, uint32_t count);")
@@ -10830,6 +11047,7 @@ test "Linux shell lowers IconRun entries to centered TextRuns with safe clip/tex
 #ifndef UI_RUN_OVERLAY
 #define UI_RUN_OVERLAY 0x80u
 #endif
+#define UI_FACE_EMOJI 8u
 typedef struct UiGpu UiGpu;
 typedef struct UiText UiText;
 typedef struct LinuxShell {
@@ -10849,6 +11067,8 @@ static float g_measure_scale = 0.5f;
 static float g_last_scale = 0.0f;
 static float effective_scale(const LinuxShell *s) { return s->scale; }
 static UiText *ui_gpu_text(UiGpu *g) { return g ? (UiText *)&g_dummy_text : NULL; }
+static bool g_color_emoji = false;
+static bool ui_text_color_emoji(const UiText *t) { return t && g_color_emoji; }
 static float ui_text_measure(UiText *t, float scale, const uint8_t *text, uint64_t len, float pt, uint32_t w, const uint8_t *fam, uint64_t flen) {
     (void)t; (void)text; (void)len; (void)w; (void)fam; (void)flen;
     g_last_scale = scale;
@@ -10946,6 +11166,18 @@ static int test_basic_and_sizing(void) {
     if (er[3].size_milli != (uint16_t)(13u * 64u) || er[3].byte_off != p_fire || er[3].byte_len != 4u) return 16;
     if (er[4].byte_off != p_k1 || er[4].byte_len != 7u) return 17;
     if (er[5].byte_off != p_kh || er[5].byte_len != 4u) return 18;
+    linux_oob_filter_free(&oob);
+
+    // With a color emoji font an emoji takes the whole square, and text_linux.c fits it; other icons
+    // stay glyphs of face 0.
+    g_color_emoji = true;
+    er = NULL; ern = 0u; etxt = (const uint8_t *)pool; etlen = plen; prefix = 0u;
+    memset(&oob, 0, sizeof(oob));
+    linux_lower_icons(&s, icons, 11u, NULL, 0u, (const uint8_t *)pool, plen, NULL, 0u,
+        &eq, &eqn, &et, &etn, &ei, &ein, &es, &esn, &er, &ern, &etxt, &etlen, &ec, &ecn, &prefix, &oob);
+    g_color_emoji = false;
+    if (prefix != 6u || er[3].face != UI_FACE_EMOJI || er[3].size_milli != (uint16_t)(20u * 64u)) return 21;
+    if (er[3].byte_off != p_fire || er[3].byte_len != 4u || er[0].face != 0u || er[4].face != 0u) return 22;
     linux_oob_filter_free(&oob);
 
     // Wide glyph shrinks against shaped advance; light theme ink switches to 28.

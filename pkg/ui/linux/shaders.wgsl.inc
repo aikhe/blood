@@ -78,6 +78,7 @@ struct ClipRect {
 @group(0) @binding(6) var atlas: texture_2d<f32>;
 @group(0) @binding(7) var atlas_samp: sampler;
 @group(0) @binding(9) var<uniform> target_px: vec2<f32>;
+@group(0) @binding(10) var color_atlas: texture_2d<f32>;
 @group(1) @binding(0) var image_tex: texture_2d<f32>;
 @group(1) @binding(1) var image_samp: sampler;
 
@@ -505,6 +506,27 @@ fn txb_text_coverage(cov: f32, luminance: f32, pol: u32) -> f32 {
     return mix(txb_srgb_cov(a, ink_lin, ink_srgb, 0.94), txb_srgb_cov(a, ink_lin, ink_srgb, 0.06), t);
 }
 
+// The colour atlas holds what FreeType renders: BGRA8, premultiplied, its colour sRGB-encoded.
+fn color_texel(at: vec2<i32>) -> vec4<f32> {
+    let t = textureLoad(color_atlas, clamp(at, vec2<i32>(0), vec2<i32>(textureDimensions(color_atlas)) - 1), 0);
+    if (t.a <= 0.0) { return vec4<f32>(0.0); }
+    let c = min(t.rgb / t.a, vec3<f32>(1.0));
+    return vec4<f32>(txb_srgb_decode(c.r), txb_srgb_decode(c.g), txb_srgb_decode(c.b), 1.0) * t.a;
+}
+
+// A colour glyph under this pixel, linear and premultiplied, moved by frac as glyph_fs moves coverage.
+fn color_glyph(in: GlyphVOut) -> vec4<f32> {
+    let at = vec2<i32>(floor(in.uv * vec2<f32>(textureDimensions(color_atlas))));
+    let c00 = color_texel(at);
+    if (in.frac.x <= 0.0 && in.frac.y <= 0.0) { return c00; }
+    let here = step(in.cell, in.size);
+    let back = step(vec2<f32>(1.0), in.cell);
+    let c10 = color_texel(at - vec2<i32>(1, 0)) * back.x * here.y;
+    let c01 = color_texel(at - vec2<i32>(0, 1)) * here.x * back.y;
+    let c11 = color_texel(at - vec2<i32>(1, 1)) * back.x * back.y;
+    return mix(mix(c00 * here.x * here.y, c10, in.frac.x), mix(c01, c11, in.frac.x), in.frac.y);
+}
+
 @fragment
 fn glyph_fs(in: GlyphVOut) -> @location(0) vec4<f32> {
     var coverage_scale = 1.0;
@@ -522,6 +544,12 @@ fn glyph_fs(in: GlyphVOut) -> @location(0) vec4<f32> {
             let edge = min(pt.y - box.y, box.y + box.w - pt.y);
             coverage_scale = coverage_scale * clamp(edge * (64.0 / f32(feather)), 0.0, 1.0);
         }
+    }
+    // pol == 3 (GLYPH_COLOR_POL): its own colours, faded by the run's alpha.
+    if (pol == 3u) {
+        let c = color_glyph(in) * (in.color.a * coverage_scale);
+        if (c.a <= 0.002) { discard; }
+        return c;
     }
     var cov = textureSampleLevel(atlas, atlas_samp, in.uv, 0.0).r;
     if (in.frac.x > 0.0 || in.frac.y > 0.0) {
