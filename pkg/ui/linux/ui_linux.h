@@ -137,6 +137,8 @@ uint64_t blood_linux_window_display(uint64_t host, UiDisplayMetrics *out, uint64
 #define UI_FACE_MONO         4u
 #define UI_FACE_LIGHT        5u
 #define UI_FACE_TABULAR_MONO 6u
+// A lowered emoji icon: one colour emoji fitted to the run's rect (as in ../win/ui_win.h).
+#define UI_FACE_EMOJI        8u
 #define UI_FACE_USER         16u
 #define UI_FACE_SLOTS   256u
 // TextRun.align: bits 0..1 horizontal align (0..2), bit 2 trim cap, bit 3 banded (clip lane 1
@@ -151,6 +153,7 @@ uint64_t blood_linux_window_display(uint64_t host, UiDisplayMetrics *out, uint64
 // QuadInst.flags, ImageInst.flags and StrokeInst.meta[2]: this bit puts the instance on the overlay layer.
 #define UI_FLAG_OVERLAY 4u
 #define UI_ATLAS_DIM    2048u
+#define UI_COLOR_ATLAS_DIM 1024u
 // The most pixels a side the Linux host asks a GPU for, in an image or a window.
 #define UI_MAX_IMAGE_DIM 16384u
 #define UI_NO_CLIP      0xFFFFFFFFu
@@ -168,8 +171,8 @@ bool         ui_linux_a11y_update(
 bool         ui_linux_a11y_announce(UiLinuxA11y *a, const uint8_t *text, uint64_t text_len, bool polite);
 void         ui_linux_a11y_destroy(UiLinuxA11y *a);
 
-// Text (text_linux.c, for wgpu_linux.c): an R8 2048x2048 glyph atlas in 4 subpixel bins, rasterized
-// by FreeType from the faces Fontconfig finds, shaped by HarfBuzz.
+// Text (text_linux.c, for wgpu_linux.c): an R8 2048x2048 glyph atlas in 4 subpixel bins and a smaller
+// BGRA8 one for colour emoji, rasterized by FreeType from the faces Fontconfig finds, shaped by HarfBuzz.
 typedef struct UiText UiText;
 UiText        *ui_text_create(float scale);
 void           ui_text_destroy(UiText *t);
@@ -202,6 +205,15 @@ uint32_t       ui_text_shape_band(
 // The atlas rows written since the last call, [*y0, *y1); false when there are none.
 bool           ui_text_take_dirty(UiText *t, uint32_t *y0, uint32_t *y1);
 const uint8_t *ui_text_atlas(const UiText *t);
+// The same for the colour atlas: UI_COLOR_ATLAS_DIM square, premultiplied BGRA8 with sRGB-encoded
+// colour. NULL, with no dirty rows, until a run draws its first colour glyph.
+bool           ui_text_take_color_dirty(UiText *t, uint32_t *y0, uint32_t *y1);
+const uint8_t *ui_text_color_atlas(const UiText *t);
+// Whether an installed font draws emoji in colour: for this UiText, and before there is one.
+bool           ui_text_color_emoji(const UiText *t);
+bool           ui_text_color_emoji_installed(void);
+// Forgets the colour rasters of one emoji, or of all of them when key_len is 0; answers how many.
+uint64_t       ui_text_evict_icon(UiText *t, const uint8_t *key, uint64_t key_len);
 float          ui_text_measure(UiText *t, float scale, const uint8_t *text, uint64_t text_len, float size_pt, uint32_t weight, const uint8_t *family, uint64_t family_len);
 // out[0..4] = ascent, descent (positive), leading, cap height in points.
 bool           ui_text_font_metrics(UiText *t, float size_pt, uint32_t face, float out[4]);
@@ -266,6 +278,7 @@ bool     ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint
 uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h);
 void     ui_gpu_release_image(UiGpu *g, uint32_t image);
 // Headless only: the last frame as an 8-bit straight-alpha sRGB PNG.
+uint64_t ui_gpu_evict_icon(UiGpu *g, const uint8_t *key, uint64_t key_len);
 UiText  *ui_gpu_text(UiGpu *g);
 bool     ui_gpu_save_png(UiGpu *g, const char *path);
 uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap);

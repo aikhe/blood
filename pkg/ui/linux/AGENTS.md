@@ -33,6 +33,12 @@ Run `blood test pkg/ui/window/wayland_tests.blood` with `DISPLAY` unset and `WAY
 
 `protocols/` contains unmodified `wayland-scanner` 1.23.1 output from [wlr-protocols](https://github.com/swaywm/wlr-protocols/blob/b010a03648b88d143236de193bddbfea0c08bc84/unstable/wlr-layer-shell-unstable-v1.xml). Regenerate with `client-header` and `private-code` as for xdg-shell. `wayland_linux.c` includes both files inside the optional desktop-header guard so the standalone Linux smoke build and the package link the same protocol.
 
+## Font fallback and color emoji
+
+`fallback_linux.h` picks the font for what a run's own face lacks: the base fallback face, then `FcFontSort`'s list for the user's locale. The choice depends only on the installed fonts, so `text_linux.c` (drawing) and `ui_text_measure` in `wgpu_linux.c` (widths) must both go through it. Emoji clusters, by the same rule as `rn_is_color_emoji` in `../terminal/render.blood`, are shaped whole with the color emoji font and drawn from a second, BGRA8 atlas (`GlyphInst.clip_ix` polarity 3 marks them). That atlas is one texel until the first color glyph.
+
+`UI_CAP_ICONS` is set when an installed font draws emoji in color through FreeType: bitmap strikes (`NotoColorEmoji.ttf`) and COLRv0. COLRv1- and SVG-only fonts are passed over, since FreeType alone does not draw them.
+
 ## Traps
 - `shaders_wgsl.h` embeds `shaders.wgsl.inc` directly with C23 `#embed`. Keep the `.inc` suffix: the native object cache tracks it as a header dependency.
 - `third_party/` is `wayland-scanner` output (1.22 for xdg-shell and xdg-decoration-unstable-v1, 1.23.1 for cursor-shape-v1); regenerate, never hand-edit. The optional text-input-v3 bindings are absent. AT-SPI stays off by default (`UI_LINUX_A11Y_ENABLED = 0`).
