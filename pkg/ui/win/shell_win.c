@@ -2768,7 +2768,6 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             signal_wake(s);
             return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
 
-        case WM_DISPLAYCHANGE:
         case WM_POWERBROADCAST:
             signal_wake(s);
             return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
