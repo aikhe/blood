@@ -1536,10 +1536,10 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
     return drain_events(s, host, ev_buf, ev_cap);
 }
 
-// Lower `IconRun` entries into centered `TextRun`s (face 0) reusing per-shell scratch buffers.
-// `UI_CAP_ICONS` stays unset because full-color BGRA8 icon atlasing and `blood_ui_evict_icon` are
-// not implemented yet; this keeps SF Symbols, file icons, and emoji visible on Linux without adding
-// a private PUA face slot.
+// Lower `IconRun` entries into centered `TextRun`s reusing per-shell scratch buffers: symbols and file
+// icons as glyphs of face 0, without a private PUA face slot, and emoji in full color as `UI_FACE_EMOJI`
+// runs, which text_linux.c fits to their rect. `UI_CAP_ICONS` is set only where a font for those is
+// installed; elsewhere emoji are lowered to face 0 too.
 #include "../ui_icons.h"
 
 static void *linux_ensure_buf(void *ptr, size_t *cap, size_t need, size_t elem_size) {
@@ -1796,7 +1796,8 @@ static void linux_lower_icons(
         } else {
             glyph = ui_lookup_symbol(name, ic->byte_len);
         }
-        tr.face = 0u;
+        bool color_emoji = base_kind == UI_ICON_EMOJI && txt && ui_text_color_emoji(txt);
+        tr.face = color_emoji ? (uint8_t)UI_FACE_EMOJI : 0u;
 
         // File and emoji icons ignore size_milli (matching macOS). Symbol icons clamp explicit
         // size_milli to 0.95*side, and glyphs are fitted against actual shaped advance so wide
@@ -1808,9 +1809,9 @@ static void linux_lower_icons(
             float req_pt = (float)ic->size_milli / 64.0f;
             pt = req_pt < cap_pt ? req_pt : cap_pt;
         } else {
-            pt = side * ((base_kind == UI_ICON_EMOJI) ? 0.65f : 0.8f);
+            pt = side * (color_emoji ? 1.0f : (base_kind == UI_ICON_EMOJI) ? 0.65f : 0.8f);
         }
-        if (txt && side > 1.0f) {
+        if (txt && !color_emoji && side > 1.0f) {
             const uint8_t *gb = glyph ? (const uint8_t *)glyph : name;
             uint64_t gl_m = glyph ? (uint64_t)strlen(glyph) : (uint64_t)ic->byte_len;
             float fit_pt = pt < 1.0f ? 1.0f : (pt > 1023.984375f ? 1023.984375f : pt);
@@ -2201,6 +2202,7 @@ uint64_t blood_ui_capabilities(void) {
 #endif
 #if UI_LINUX_HAS_WGPU
     uint64_t caps = UI_CAP_UI_SCALE;
+    if (ui_text_color_emoji_installed()) caps |= UI_CAP_ICONS;
     // Before open, only an X11-only session guarantees positioning. Window.open
     // also probes the selected backend in case Wayland falls back to X11.
     const char *wl = getenv("WAYLAND_DISPLAY");
@@ -2593,7 +2595,8 @@ uint64_t blood_ui_clear_external_texture(uint64_t host, uint64_t slot) { (void)h
 // This backend has no external texture leases.
 uint64_t blood_ui_gpu_fence(uint64_t host, uint64_t token) { (void)host; (void)token; return 0u; }
 uint64_t blood_ui_evict_icon(uint64_t host, const uint8_t *key, uint64_t key_len) {
-    (void)host; (void)key; (void)key_len; return 0u;
+    BORROW_SHELL(s, host);
+    return s && !s->dead ? ui_gpu_evict_icon(s->gpu, key, key_len) : 0u;
 }
 uint64_t blood_ui_haptic(uint64_t host, uint64_t kind) { (void)host; (void)kind; return 0u; }
 uint64_t blood_ui_set_screen_share_private(uint64_t host, uint64_t hidden) { (void)host; (void)hidden; return 0u; }
