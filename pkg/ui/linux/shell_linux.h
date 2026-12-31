@@ -92,6 +92,8 @@ typedef struct LinuxPosts {
     uint64_t  quit_pending_ns;
 } LinuxPosts;
 
+enum { X11_WITHDRAW_IDLE = 0u, X11_WITHDRAW_PENDING = 1u, X11_WITHDRAW_SHOW_PENDING = 2u };
+
 typedef struct LinuxShell {
     UiSurfaceKind kind;
     UiGpu        *gpu;
@@ -251,6 +253,9 @@ typedef struct LinuxShell {
 
     pthread_mutex_t mu;
     bool            mu_init;
+    pthread_t       owner_tid;
+    atomic_bool     has_owner_tid;
+    bool            sib_notified; // guarded by mu: sibling poll already woke once for pending inbox
     int             wake_fds[2];
     bool            fd_waiting; // guarded by g_fd_mu
     bool            fd_first;
@@ -335,6 +340,8 @@ UI_LINUX_INTERNAL void     teardown_wayland(LinuxShell *s);
 UI_LINUX_INTERNAL bool     open_wayland(LinuxShell *s);
 UI_LINUX_INTERNAL bool     wayland_wait(LinuxShell *s, uint64_t host, int timeout);
 UI_LINUX_INTERNAL void     wayland_dispatch_pending(LinuxShell *s);
+UI_LINUX_INTERNAL int      wayland_prepare_sibling_poll(LinuxShell *s, struct pollfd *out);
+UI_LINUX_INTERNAL void     wayland_finish_sibling_poll(LinuxShell *s, short revents);
 UI_LINUX_INTERNAL void     wayland_request_frame(LinuxShell *s);
 UI_LINUX_INTERNAL void     wayland_drop_frame(LinuxShell *s);
 UI_LINUX_INTERNAL bool     wayland_frame_ready(LinuxShell *s);

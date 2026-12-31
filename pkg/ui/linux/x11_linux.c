@@ -1208,7 +1208,6 @@ static bool x11_create_window(LinuxShell *s, xcb_screen_t *scr, uint32_t events,
 }
 
 enum { X11_ABOVE_DEFAULT = 0u, X11_ABOVE_OFF = 1u, X11_ABOVE_ON = 2u };
-enum { X11_WITHDRAW_IDLE = 0u, X11_WITHDRAW_PENDING = 1u, X11_WITHDRAW_SHOW_PENDING = 2u };
 #define X11_WITHDRAW_TIMEOUT_NS 250000000uLL
 #define X11_NET_WM_STATE_MAX_ATOMS 256u
 

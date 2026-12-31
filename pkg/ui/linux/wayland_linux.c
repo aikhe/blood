@@ -1607,6 +1607,51 @@ UI_LINUX_INTERNAL void wayland_dispatch_pending(LinuxShell *s) {
     else if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) shell_die(s);
 }
 
+// Prepares a same-thread sibling Wayland display for inclusion in another window's poll().
+// Returns 1 when `out` is armed (caller must pair with wayland_finish_sibling_poll),
+// 0 when buffered events were already dispatched or the display died (caller must not sleep),
+// and -1 when no display is attached.
+UI_LINUX_INTERNAL int wayland_prepare_sibling_poll(LinuxShell *s, struct pollfd *out) {
+    if (!s || !s->wl_dpy) return -1;
+    if (!wl_clip_dispatch_src_pending(s)) {
+        shell_die(s);
+        return 0;
+    }
+    if (wl_display_prepare_read(s->wl_dpy) != 0) {
+        wayland_dispatch_pending(s);
+        return 0;
+    }
+    short wl_events = POLLIN;
+    if (wl_display_flush(s->wl_dpy) < 0) {
+        if (errno != EAGAIN) {
+            wl_display_cancel_read(s->wl_dpy);
+            shell_die(s);
+            return 0;
+        }
+        wl_events |= POLLOUT;
+    }
+    *out = (struct pollfd){ .fd = wl_display_get_fd(s->wl_dpy), .events = wl_events };
+    return 1;
+}
+
+UI_LINUX_INTERNAL void wayland_finish_sibling_poll(LinuxShell *s, short revents) {
+    if (!s || !s->wl_dpy) return;
+    if (revents & POLLIN) {
+        if (wl_display_read_events(s->wl_dpy) < 0) {
+            shell_die(s);
+        } else {
+            wayland_dispatch_pending(s);
+        }
+        return;
+    }
+    wl_display_cancel_read(s->wl_dpy);
+    if (revents & (POLLHUP | POLLERR | POLLNVAL)) {
+        shell_die(s);
+    } else if (revents & POLLOUT) {
+        if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) shell_die(s);
+    }
+}
+
 static void frame_done(void *d, struct wl_callback *cb, uint32_t t) {
     (void)t;
     LinuxShell *s = d;

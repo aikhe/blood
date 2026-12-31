@@ -12177,3 +12177,319 @@ int main(void) {
         assert ran.stderr.contains("ui wgpu: no memory to upload a frame's images")
     }
 }
+
+test "Linux multi-window poll wakes immediately on unfocused sibling input without idle busy-looping" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+#include <sys/socket.h>
+
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+bool ui_gpu_post_next(UiGpu *, UiLinuxPostPass, void *) { return true; }
+
+static void scroll_done(void *d, struct wl_callback *cb, uint32_t seq) {
+    LinuxShell *sh = (LinuxShell *)d;
+    wl_callback_destroy(cb);
+    ui_linux_push(sh, (HostEvent){ .kind = EV_SCROLL, .a = (int32_t)seq, .b = -16, .t_ns = mono_ns() });
+}
+static const struct wl_callback_listener scroll_l = { .done = scroll_done };
+
+typedef struct {
+    int      fd;
+    uint32_t msg[3];
+    long     delay_ns;
+} DelayedWlMsg;
+
+static void *send_wl_msg(void *arg) {
+    DelayedWlMsg *m = (DelayedWlMsg *)arg;
+    struct timespec ts = { .tv_nsec = m->delay_ns };
+    nanosleep(&ts, NULL);
+    assert(write(m->fd, m->msg, sizeof(m->msg)) == (ssize_t)sizeof(m->msg));
+    return NULL;
+}
+
+typedef struct {
+    LinuxShell *sh;
+    uint64_t    host;
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    bool        ready;
+    bool        done;
+} OtherThreadShell;
+
+static void *other_thread_owner(void *arg) {
+    OtherThreadShell *ctx = (OtherThreadShell *)arg;
+    HostEvent ev = { 0 };
+    assert(blood_ui_poll(ctx->host, 0, &ev, 1) == 0);
+    pthread_mutex_lock(&ctx->mu);
+    ctx->ready = true;
+    pthread_cond_signal(&ctx->cv);
+    while (!ctx->done) pthread_cond_wait(&ctx->cv, &ctx->mu);
+    pthread_mutex_unlock(&ctx->mu);
+    return NULL;
+}
+
+static void init_wl_shell(LinuxShell *sh, int sv[2]) {
+    memset(sh, 0, sizeof(*sh));
+    sh->kind = UI_SURFACE_WAYLAND;
+    sh->w_pt = 100u;
+    sh->h_pt = 100u;
+    pthread_mutex_init(&sh->mu, NULL);
+    sh->mu_init = true;
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    sh->wl_dpy = wl_display_connect_to_fd(sv[0]);
+    assert(sh->wl_dpy && pipe(sh->wake_fds) == 0);
+    assert(fcntl(sh->wake_fds[0], F_SETFL, O_NONBLOCK) == 0);
+    ui_shell_core_init(&sh->core, true);
+}
+
+static void cleanup_wl_shell(LinuxShell *sh, int sv[2]) {
+    wl_display_disconnect(sh->wl_dpy);
+    close(sv[1]);
+    close(sh->wake_fds[0]);
+    close(sh->wake_fds[1]);
+    pthread_mutex_destroy(&sh->mu);
+}
+
+int main(void) {
+    static LinuxShell s1, s2, s3;
+    int sv1[2], sv2[2], sv3[2];
+    init_wl_shell(&s1, sv1);
+    init_wl_shell(&s2, sv2);
+    init_wl_shell(&s3, sv3);
+    s1.owner_tid = pthread_self();
+    atomic_store(&s1.has_owner_tid, true);
+    s2.owner_tid = pthread_self();
+    atomic_store(&s2.has_owner_tid, true);
+    uint64_t h1 = ui_host_table_alloc(&g_shells, &s1);
+    uint64_t h2 = ui_host_table_alloc(&g_shells, &s2);
+    uint64_t h3 = ui_host_table_alloc(&g_shells, &s3);
+    assert(h1 && h2 && h3);
+
+    // Register s3 on a different thread so it must stay isolated from s1's poll().
+    OtherThreadShell ot = { .sh = &s3, .host = h3, .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
+    pthread_t t_other;
+    assert(pthread_create(&t_other, NULL, other_thread_owner, &ot) == 0);
+    pthread_mutex_lock(&ot.mu);
+    while (!ot.ready) pthread_cond_wait(&ot.cv, &ot.mu);
+    pthread_mutex_unlock(&ot.mu);
+
+    HostEvent ev = { 0 };
+
+    // 1. Wayland input on unfocused sibling s2 wakes blocked poll(h1, 2000) immediately.
+    struct wl_callback *cb1 = wl_display_sync(s2.wl_dpy);
+    assert(cb1 && wl_callback_add_listener(cb1, &scroll_l, &s2) == 0);
+    assert(wl_display_flush(s2.wl_dpy) >= 0);
+    DelayedWlMsg m1 = {
+        .fd = sv2[1],
+        .msg = { wl_proxy_get_id((struct wl_proxy *)cb1), 12u << 16, 42u },
+        .delay_ns = 20000000L,
+    };
+    pthread_t writer;
+    assert(pthread_create(&writer, NULL, send_wl_msg, &m1) == 0);
+    uint64_t t0 = mono_ns();
+    assert(blood_ui_poll(h1, 2000, &ev, 1) == 0);
+    uint64_t elapsed_ms = (mono_ns() - t0) / 1000000uLL;
+    pthread_join(writer, NULL);
+    assert(elapsed_ms < 250uLL);
+    assert(blood_ui_poll(h2, 0, &ev, 1) == 1 && ev.kind == EV_SCROLL && ev.a == 42);
+    assert(blood_ui_poll(h2, 0, &ev, 1) == 0);
+
+    // 2. Idle multi-window poll sleeps the full timeout (no busy-looping).
+    t0 = mono_ns();
+    assert(blood_ui_poll(h1, 60, &ev, 1) == 0);
+    elapsed_ms = (mono_ns() - t0) / 1000000uLL;
+    assert(elapsed_ms >= 45uLL);
+
+    // 3. Unpolled sibling with unread inbox wakes once, then sleeps without busy-looping.
+    struct wl_callback *cb2 = wl_display_sync(s2.wl_dpy);
+    assert(cb2 && wl_callback_add_listener(cb2, &scroll_l, &s2) == 0);
+    assert(wl_display_flush(s2.wl_dpy) >= 0);
+    uint32_t msg2[3] = { wl_proxy_get_id((struct wl_proxy *)cb2), 12u << 16, 77u };
+    assert(write(sv2[1], msg2, sizeof(msg2)) == (ssize_t)sizeof(msg2));
+    t0 = mono_ns();
+    assert(blood_ui_poll(h1, 2000, &ev, 1) == 0);
+    assert((mono_ns() - t0) / 1000000uLL < 100uLL);
+    // Do NOT poll h2 yet: next poll(h1, 60) must still sleep cleanly.
+    t0 = mono_ns();
+    assert(blood_ui_poll(h1, 60, &ev, 1) == 0);
+    assert((mono_ns() - t0) / 1000000uLL >= 45uLL);
+    assert(blood_ui_poll(h2, 0, &ev, 1) == 1 && ev.kind == EV_SCROLL && ev.a == 77);
+
+    // 4. Posted event on sibling s2 before poll(h1, 2000) wakes immediately.
+    assert(blood_ui_post_event(h2, 95, 0, 123, 0) == 1);
+    t0 = mono_ns();
+    assert(blood_ui_poll(h1, 2000, &ev, 1) == 0);
+    assert((mono_ns() - t0) / 1000000uLL < 100uLL);
+    assert(blood_ui_poll(h2, 0, &ev, 1) == 1 && ev.kind == 95 && ev.a == 123);
+
+    // 5. Cross-thread sibling s3 does not wake main-thread poll(h1, 60).
+    struct wl_callback *cb3 = wl_display_sync(s3.wl_dpy);
+    assert(cb3 && wl_callback_add_listener(cb3, &scroll_l, &s3) == 0);
+    assert(wl_display_flush(s3.wl_dpy) >= 0);
+    uint32_t msg3[3] = { wl_proxy_get_id((struct wl_proxy *)cb3), 12u << 16, 99u };
+    assert(write(sv3[1], msg3, sizeof(msg3)) == (ssize_t)sizeof(msg3));
+    t0 = mono_ns();
+    assert(blood_ui_poll(h1, 60, &ev, 1) == 0);
+    assert((mono_ns() - t0) / 1000000uLL >= 45uLL);
+
+    // 6. Sibling hangup marks sibling dead and subsequent polls do not spin.
+    close(sv2[1]);
+    sv2[1] = -1;
+    t0 = mono_ns();
+    assert(blood_ui_poll(h1, 2000, &ev, 1) == 0);
+    assert((mono_ns() - t0) / 1000000uLL < 100uLL);
+    assert(atomic_load(&s2.dead));
+    t0 = mono_ns();
+    assert(blood_ui_poll(h1, 60, &ev, 1) == 0);
+    assert((mono_ns() - t0) / 1000000uLL >= 45uLL);
+
+    pthread_mutex_lock(&ot.mu);
+    ot.done = true;
+    pthread_cond_signal(&ot.cv);
+    pthread_mutex_unlock(&ot.mu);
+    pthread_join(t_other, NULL);
+    pthread_mutex_destroy(&ot.mu);
+    pthread_cond_destroy(&ot.cv);
+
+    assert(ui_host_table_release(&g_shells, h3, NULL) == &s3);
+    assert(ui_host_table_release(&g_shells, h2, NULL) == &s2);
+    assert(ui_host_table_release(&g_shells, h1, NULL) == &s1);
+    wl_callback_destroy(cb3);
+    cleanup_wl_shell(&s3, sv3);
+    wl_display_disconnect(s2.wl_dpy);
+    close(s2.wake_fds[0]);
+    close(s2.wake_fds[1]);
+    pthread_mutex_destroy(&s2.mu);
+    cleanup_wl_shell(&s1, sv1);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
+test "Linux multi-window poll wakes immediately on unfocused X11 sibling input without idle busy-looping" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <xcb/xcb.h>
+
+static int g_mock_x11_fd = -1;
+static int g_mock_x11_err = 0;
+
+static int mock_xcb_get_fd(xcb_connection_t *c) {
+    (void)c;
+    return g_mock_x11_fd;
+}
+static int mock_xcb_conn_err(xcb_connection_t *c) {
+    (void)c;
+    return g_mock_x11_err;
+}
+static xcb_generic_event_t *mock_xcb_poll_ev(xcb_connection_t *c) {
+    (void)c;
+    if (g_mock_x11_fd < 0) return NULL;
+    uint8_t b = 0;
+    if (read(g_mock_x11_fd, &b, 1) != 1) return NULL;
+    xcb_focus_in_event_t *ev = calloc(1, sizeof(*ev));
+    assert(ev);
+    ev->response_type = XCB_FOCUS_IN;
+    ev->detail = XCB_NOTIFY_DETAIL_ANCESTOR;
+    return (xcb_generic_event_t *)ev;
+}
+
+#define xcb_get_file_descriptor mock_xcb_get_fd
+#define xcb_connection_has_error mock_xcb_conn_err
+#define xcb_poll_for_event mock_xcb_poll_ev
+#include "pkg/ui/linux/shell_linux.c"
+#include <sys/socket.h>
+
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+bool ui_gpu_post_next(UiGpu *, UiLinuxPostPass, void *) { return true; }
+
+static void *send_x11_byte(void *arg) {
+    struct timespec ts = { .tv_nsec = 20000000L };
+    nanosleep(&ts, NULL);
+    assert(write(*(int *)arg, "x", 1) == 1);
+    return NULL;
+}
+
+int main(void) {
+    static LinuxShell s1, sx;
+    int sv1[2], xp[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv1) == 0 && pipe(xp) == 0);
+    assert(fcntl(xp[0], F_SETFL, O_NONBLOCK) == 0);
+    g_mock_x11_fd = xp[0];
+
+    s1.kind = UI_SURFACE_WAYLAND;
+    s1.w_pt = s1.h_pt = 100u;
+    pthread_mutex_init(&s1.mu, NULL);
+    s1.mu_init = true;
+    s1.wl_dpy = wl_display_connect_to_fd(sv1[0]);
+    assert(s1.wl_dpy && pipe(s1.wake_fds) == 0 && fcntl(s1.wake_fds[0], F_SETFL, O_NONBLOCK) == 0);
+    ui_shell_core_init(&s1.core, true);
+    s1.owner_tid = pthread_self();
+    atomic_store(&s1.has_owner_tid, true);
+
+    sx.kind = UI_SURFACE_XCB;
+    sx.w_pt = sx.h_pt = 100u;
+    pthread_mutex_init(&sx.mu, NULL);
+    sx.mu_init = true;
+    sx.xcb = (xcb_connection_t *)&sx;
+    assert(pipe(sx.wake_fds) == 0 && fcntl(sx.wake_fds[0], F_SETFL, O_NONBLOCK) == 0);
+    ui_shell_core_init(&sx.core, true);
+    sx.owner_tid = pthread_self();
+    atomic_store(&sx.has_owner_tid, true);
+
+    uint64_t h1 = ui_host_table_alloc(&g_shells, &s1);
+    uint64_t hx = ui_host_table_alloc(&g_shells, &sx);
+    assert(h1 && hx);
+
+    HostEvent ev = { 0 };
+    pthread_t writer;
+    assert(pthread_create(&writer, NULL, send_x11_byte, &xp[1]) == 0);
+    uint64_t t0 = mono_ns();
+    assert(blood_ui_poll(h1, 2000, &ev, 1) == 0);
+    uint64_t elapsed_ms = (mono_ns() - t0) / 1000000uLL;
+    pthread_join(writer, NULL);
+    assert(elapsed_ms < 250uLL);
+    assert(blood_ui_poll(hx, 0, &ev, 1) == 1 && ev.kind == EV_FOCUS);
+
+    // Idle X11 sibling does not busy-spin h1's poll.
+    t0 = mono_ns();
+    assert(blood_ui_poll(h1, 60, &ev, 1) == 0);
+    assert((mono_ns() - t0) / 1000000uLL >= 45uLL);
+
+    // Hangup on X11 sibling fd marks it dead and subsequent polls do not spin.
+    close(xp[1]);
+    t0 = mono_ns();
+    assert(blood_ui_poll(h1, 2000, &ev, 1) == 0);
+    assert((mono_ns() - t0) / 1000000uLL < 100uLL);
+    assert(atomic_load(&sx.dead));
+    t0 = mono_ns();
+    assert(blood_ui_poll(h1, 60, &ev, 1) == 0);
+    assert((mono_ns() - t0) / 1000000uLL >= 45uLL);
+
+    assert(ui_host_table_release(&g_shells, hx, NULL) == &sx);
+    assert(ui_host_table_release(&g_shells, h1, NULL) == &s1);
+    close(xp[0]);
+    close(sx.wake_fds[0]);
+    close(sx.wake_fds[1]);
+    pthread_mutex_destroy(&sx.mu);
+    wl_display_disconnect(s1.wl_dpy);
+    close(sv1[1]);
+    close(s1.wake_fds[0]);
+    close(s1.wake_fds[1]);
+    pthread_mutex_destroy(&s1.mu);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
