@@ -231,17 +231,21 @@ static bool push_core_locked(LinuxShell *s, HostEvent ev) {
 
 static bool push_locked(LinuxShell *s, HostEvent ev) {
     if (ev.kind == EV_QUIT) {
+        s->sib_notified = false;
         if (!s->quit_pending && push_core_locked(s, ev)) return true;
         ui_inbox_latch_quit(&s->quit_pending, &s->quit_pending_mods, &s->quit_pending_ns, ev.mods, ev.t_ns);
         return true;
     }
     if (ev.kind == UI_EV_HIDDEN) {
+        s->sib_notified = false;
         if (!s->ev_hidden_pending && push_core_locked(s, ev)) return true;
         s->ev_hidden_pending = true;
         if (ev.t_ns > s->ev_hidden_pending_ns) s->ev_hidden_pending_ns = ev.t_ns;
         return true;
     }
-    return push_core_locked(s, ev);
+    bool queued = push_core_locked(s, ev);
+    if (queued) s->sib_notified = false;
+    return queued;
 }
 
 static bool flush_quit_locked(LinuxShell *s) {
@@ -306,6 +310,7 @@ static bool post_locked(LinuxShell *s, HostEvent ev) {
         order_resize_locked(s, ev);
         linux_clear_resize_synthetic(s);
     }
+    s->sib_notified = false;
     sync_post_lead_locked(s);
     return true;
 }
@@ -512,6 +517,7 @@ UI_LINUX_INTERNAL void ui_linux_request_repaint(LinuxShell *s) {
     if (!atomic_load_explicit(&s->dead, memory_order_acquire) && ui_shell_core_is_visible(&s->core)) {
         wake = !s->repaint_pending && s->w_pt > 0u && s->h_pt > 0u;
         s->repaint_pending = true;
+        s->sib_notified = false;
         if (repaint_live_locked(s)) stamp_resizes_locked(s, (int32_t)(s->w_pt * 16u), (int32_t)(s->h_pt * 16u));
     }
     pthread_mutex_unlock(&s->mu);
@@ -1083,6 +1089,8 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
         ui_gpu_enable_transparency(s->gpu);
     }
     ui_gpu_set_theme(s->gpu, s->theme_light);
+    s->owner_tid = pthread_self();
+    atomic_store_explicit(&s->has_owner_tid, true, memory_order_relaxed);
     uint64_t handle = ui_host_table_alloc(&g_shells, s);
     if (handle == 0uLL) {
         destroy_shell(s, false);
@@ -1262,11 +1270,23 @@ static void drain_global_wake(void) {
     ui_shell_wake_clear(&g_global_wake);
 }
 
-// Wait on the display, wake pipe and this window's armed watches together. A zero
-// host is a Wayland protocol-only wait: it must not consume a wake-only watch or global wake.
+typedef struct {
+    LinuxShell *shell;
+    uint64_t    host;
+    nfds_t      disp_idx;
+    nfds_t      wake_idx;
+    bool        wl_prepared;
+    bool        is_x11;
+} LinuxPollSib;
+
+// Wait on the display, wake pipe, this window's armed watches, and same-thread sibling windows
+// together so input on an unfocused window wakes a multi-window loop immediately. A zero host
+// is a Wayland protocol-only wait: it must not consume a wake-only watch, global wake, or siblings.
 UI_LINUX_INTERNAL int ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pollfd *display, int timeout) {
-    struct pollfd fds[3 + UI_FD_WATCH_CAP];
+    struct pollfd fds[3 + UI_FD_WATCH_CAP + 2u * UI_MAX_WINDOWS];
     uint64_t handles[UI_FD_WATCH_CAP];
+    LinuxPollSib sibs[UI_MAX_WINDOWS];
+    uint32_t n_sib = 0u;
     fds[0] = display ? *display : (struct pollfd){ .fd = -1 };
     fds[1] = (struct pollfd){ .fd = s->wake_fds[0], .events = POLLIN };
     nfds_t n = 2;
@@ -1291,9 +1311,120 @@ UI_LINUX_INTERNAL int ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pol
             g_idx = n;
             fds[n++] = (struct pollfd){ .fd = gw, .events = POLLIN };
         }
+        pthread_t self_tid = pthread_self();
+        ui_host_table_lock(&g_shells);
+        for (uint32_t i = 0u; i < UI_MAX_WINDOWS; i++) {
+            LinuxShell *cand = (LinuxShell *)g_shells.slots[i];
+            if (!cand || cand == s || g_shells.closing[i]) continue;
+            if (atomic_load_explicit(&cand->has_owner_tid, memory_order_acquire)
+                && !pthread_equal(cand->owner_tid, self_tid)) continue;
+            if (ui_host_table_borrow_slot_locked(&g_shells, i)) {
+                sibs[n_sib++] = (LinuxPollSib){
+                    .shell = cand,
+                    .host = g_shells.handles[i],
+                };
+            }
+        }
+        ui_host_table_unlock(&g_shells);
+
+        uint64_t now = 0uLL;
+        for (uint32_t k = 0u; k < n_sib; k++) {
+            LinuxShell *sib = sibs[k].shell;
+            if (ui_shell_core_is_closing(&sib->core)) {
+                timeout = 0;
+                continue;
+            }
+            pthread_mutex_lock(&sib->mu);
+            bool sib_dead = atomic_load_explicit(&sib->dead, memory_order_acquire);
+            bool sib_scripted = sib->kind == UI_SURFACE_HEADLESS && !sib->custom_headless;
+            bool sib_inbox_empty = sib->head == sib->tail && !sib->quit_pending && !sib->ev_hidden_pending;
+            bool sib_posts_empty = sib->posts.head == sib->posts.tail && !sib->posts.quit_pending;
+            bool sib_pending = !sib_inbox_empty || !sib_posts_empty || repaint_ready_locked(sib);
+            bool sib_drive_ticks = sib->kind != UI_SURFACE_HEADLESS && linux_live_drive_ticks(
+                sib->animating, sib->live_frame_limit, sib->live_quit_sent,
+                !ui_shell_core_is_visible(&sib->core), sib_dead
+            );
+            if (!sib_scripted && sib_pending && !sib->sib_notified) {
+                sib->sib_notified = true;
+                timeout = 0;
+            }
+            pthread_mutex_unlock(&sib->mu);
+            if (sib_scripted) continue;
+
+            if (sib->wake_fds[0] >= 0 && sib->wake_fds[0] != s->wake_fds[0]) {
+                sibs[k].wake_idx = n;
+                fds[n++] = (struct pollfd){ .fd = sib->wake_fds[0], .events = POLLIN };
+            }
+            if (timeout > 0 && !sib_dead) {
+                if (sib_drive_ticks && sib->next_tick_ns != 0uLL) {
+                    if (now == 0uLL) now = mono_ns();
+                    int t = ms_until(sib->next_tick_ns, now);
+                    if (t < timeout) timeout = t;
+                }
+                if (sib_inbox_empty && sib->rep_active) {
+                    if (now == 0uLL) now = mono_ns();
+                    int t = ms_until(sib->rep_next_ns, now);
+                    if (t < timeout) timeout = t;
+                }
+                if (sib->kind == UI_SURFACE_XCB && sib->x11_withdraw_state == X11_WITHDRAW_SHOW_PENDING) {
+                    if (now == 0uLL) now = mono_ns();
+                    int t = ms_until(sib->x11_withdraw_deadline_ns, now);
+                    if (t < timeout) timeout = t;
+                }
+            }
+            if (timeout <= 0 || sib_dead || !sib_inbox_empty) continue;
+
+            if (sib->kind == UI_SURFACE_WAYLAND && sib->wl_dpy && sib->wl_dpy != s->wl_dpy) {
+                struct pollfd sib_disp = { .fd = -1 };
+                int prep = wayland_prepare_sibling_poll(sib, &sib_disp);
+                if (prep > 0) {
+                    sibs[k].wl_prepared = true;
+                    sibs[k].disp_idx = n;
+                    fds[n++] = sib_disp;
+                } else if (prep == 0) {
+                    if (atomic_load_explicit(&sib->dead, memory_order_acquire)) drain_wake(sib);
+                    pthread_mutex_lock(&sib->mu);
+                    sib->sib_notified = true;
+                    pthread_mutex_unlock(&sib->mu);
+                    timeout = 0;
+                }
+            } else if (sib->kind == UI_SURFACE_XCB && sib->xcb && sib->xcb != s->xcb) {
+                pump_x11(sib);
+                if (xcb_connection_has_error(sib->xcb)) {
+                    shell_die(sib);
+                    drain_wake(sib);
+                    pthread_mutex_lock(&sib->mu);
+                    sib->sib_notified = true;
+                    pthread_mutex_unlock(&sib->mu);
+                    timeout = 0;
+                } else {
+                    pthread_mutex_lock(&sib->mu);
+                    bool has_ev = sib->head != sib->tail || sib->quit_pending
+                        || sib->ev_hidden_pending || repaint_ready_locked(sib);
+                    if (has_ev) sib->sib_notified = true;
+                    pthread_mutex_unlock(&sib->mu);
+                    if (has_ev) {
+                        timeout = 0;
+                    } else {
+                        int xfd = xcb_get_file_descriptor(sib->xcb);
+                        if (xfd >= 0) {
+                            sibs[k].is_x11 = true;
+                            sibs[k].disp_idx = n;
+                            fds[n++] = (struct pollfd){ .fd = xfd, .events = POLLIN };
+                        }
+                    }
+                }
+            }
+        }
+        if (timeout <= 0) {
+            pthread_mutex_lock(&g_fd_mu);
+            s->fd_waiting = false;
+            pthread_mutex_unlock(&g_fd_mu);
+        }
     }
 
     int ready = poll(fds, n, timeout);
+    int saved_errno = ready < 0 ? errno : 0;
     if (host) {
         pthread_mutex_lock(&g_fd_mu);
         s->fd_waiting = false;
@@ -1308,7 +1439,46 @@ UI_LINUX_INTERNAL int ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pol
     }
     if (ready > 0 && (fds[1].revents & POLLIN)) drain_wake(s);
     if (ready > 0 && g_idx != 0 && (fds[g_idx].revents & POLLIN)) drain_global_wake();
+    for (uint32_t k = 0u; k < n_sib; k++) {
+        LinuxShell *sib = sibs[k].shell;
+        if (sibs[k].wake_idx != 0 && ready > 0 && (fds[sibs[k].wake_idx].revents & POLLIN)) {
+            drain_wake(sib);
+            pthread_mutex_lock(&sib->mu);
+            sib->sib_notified = true;
+            pthread_mutex_unlock(&sib->mu);
+        }
+        if (sibs[k].wl_prepared) {
+            short rev = ready > 0 ? fds[sibs[k].disp_idx].revents : 0;
+            wayland_finish_sibling_poll(sib, rev);
+            if (rev & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
+                if (atomic_load_explicit(&sib->dead, memory_order_acquire)) drain_wake(sib);
+                pthread_mutex_lock(&sib->mu);
+                sib->sib_notified = true;
+                pthread_mutex_unlock(&sib->mu);
+            }
+        } else if (sibs[k].is_x11 && ready > 0) {
+            short rev = fds[sibs[k].disp_idx].revents;
+            if (rev & (POLLHUP | POLLERR | POLLNVAL)) {
+                shell_die(sib);
+                drain_wake(sib);
+                pthread_mutex_lock(&sib->mu);
+                sib->sib_notified = true;
+                pthread_mutex_unlock(&sib->mu);
+            } else if (rev & POLLIN) {
+                pump_x11(sib);
+                if (xcb_connection_has_error(sib->xcb)) {
+                    shell_die(sib);
+                    drain_wake(sib);
+                }
+                pthread_mutex_lock(&sib->mu);
+                sib->sib_notified = true;
+                pthread_mutex_unlock(&sib->mu);
+            }
+        }
+        ui_host_table_end_borrow(&g_shells, sibs[k].host);
+    }
     if (display && ready >= 0) display->revents = fds[0].revents;
+    if (ready < 0) errno = saved_errno;
     return ready;
 }
 
@@ -1415,6 +1585,7 @@ static uint64_t drain_inbox(LinuxShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
     uint32_t turn = 1u + (s->tail + INBOX_CAP - s->head) % INBOX_CAP;
     if (!s->repaint_pending) s->repaint_turn = 0u;
     else if (s->repaint_turn == 0u || s->repaint_turn > turn) s->repaint_turn = turn;
+    s->sib_notified = false;
     sync_post_lead_locked(s);
     pthread_mutex_unlock(&s->mu);
     return written;
@@ -1447,6 +1618,14 @@ uint64_t blood_linux_post_event(uint64_t host, uint64_t kind, uint64_t mods, int
 uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap) {
     BORROW_SHELL(s, host);
     if (!s || !ev_buf || ev_cap == 0) return 0;
+    if (!atomic_load_explicit(&s->has_owner_tid, memory_order_acquire)) {
+        ui_host_table_lock(&g_shells);
+        if (!atomic_load_explicit(&s->has_owner_tid, memory_order_relaxed)) {
+            s->owner_tid = pthread_self();
+            atomic_store_explicit(&s->has_owner_tid, true, memory_order_release);
+        }
+        ui_host_table_unlock(&g_shells);
+    }
     if (s->kind == UI_SURFACE_HEADLESS) {
         pthread_mutex_lock(&s->mu);
         bool custom = s->custom_headless;
@@ -2331,6 +2510,10 @@ uint64_t blood_ui_adopt(uint64_t host) {
     if (s->kind == UI_SURFACE_XCB) cursor_ok = x11_set_cursor(s, UI_CURSOR_DEFAULT) != 0uLL;
     if (!cursor_ok) shell_die(s);
     reset_fd_watches(host);
+    ui_host_table_lock(&g_shells);
+    s->owner_tid = pthread_self();
+    atomic_store_explicit(&s->has_owner_tid, true, memory_order_release);
+    ui_host_table_unlock(&g_shells);
     signal_wake(s);
     return cursor_ok ? host : 0uLL;
 }
